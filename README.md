@@ -29,6 +29,8 @@ UniXNU provides shared build tools, ARM64 support, OS profiles and reusable comp
 
 Documentation: [unixnu.com](https://unixnu.com). Start with [Port a device](https://unixnu.com/porting/) or [Build and boot](https://unixnu.com/building).
 
+> **Xiaomi Pad 6S Pro CN HyperOS 3 Guide:** This fork includes the complete Chinese installation guide, UEFI patches, and packaging scripts for booting macOS 27.3 on CN HyperOS `3.0.303.0` with zero partition modifications. See [docs/zh/guide/sheng-cn-hyperos3-macos27.md](docs/zh/guide/sheng-cn-hyperos3-macos27.md).
+
 ## Repositories
 
 | Repository | Contents |

@@ -249,6 +249,24 @@ PublishInitrd (
   mRamBase = (UINT8 *)(UINTN)Start;
   mSourceBytes = (UINTN)(End - Start);
   mLogicalBytes = End - Start;
+
+  // Prefer BootShim embedded UNXNFAT1 descriptor at 0xA75FF000 when present.
+  // Used on CN HyperOS 3 GKI v4 bootloaders that ignore boot.img ramdisks.
+  {
+    CONST UINT64  *EmbedDesc = (CONST UINT64 *)(UINTN)0xA75FF000ULL;
+    if ((EmbedDesc[0] == 0x444D4152324E5855ULL) && (EmbedDesc[1] != 0) &&
+        (EmbedDesc[2] >= PACKED_HEADER_SIZE) && (EmbedDesc[2] <= 0x20000000ULL)) {
+      UINT8  *EmbedBase = (UINT8 *)(UINTN)EmbedDesc[1];
+      if (CompareMem (EmbedBase, "UNXNFAT1", 8) == 0) {
+        DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: using embedded UNXNFAT1 at 0x%lx size 0x%lx\n",
+                EmbedDesc[1], EmbedDesc[2]));
+        mRamBase = EmbedBase;
+        mSourceBytes = (UINTN)EmbedDesc[2];
+        mLogicalBytes = EmbedDesc[2];
+      }
+    }
+  }
+
   if ((mSourceBytes >= PACKED_HEADER_SIZE) && (CompareMem (mRamBase, "UNXNFAT1", 8) == 0)) {
     UINT32 ChunkSize = ReadUnaligned32 ((CONST UINT32 *)(mRamBase + 16));
     mLogicalBytes = ReadUnaligned64 ((CONST UINT64 *)(mRamBase + 8));
@@ -291,7 +309,6 @@ PublishInitrd (
     mLogicalBytes = Rounded;
   }
 
-  mRamBase                = (UINT8 *)(UINTN)Start;
   mMedia.MediaId          = 1;
   mMedia.RemovableMedia   = FALSE;
   mMedia.MediaPresent     = TRUE;
