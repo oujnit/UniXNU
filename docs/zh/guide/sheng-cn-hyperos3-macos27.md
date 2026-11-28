@@ -2,7 +2,7 @@
 
 本文档完整记录在国行小米平板 6S Pro 12.4，代号 `sheng`，型号 `24018RPACC`，12 GB 内存与 512 GB 存储版本，原厂国行澎湃 OS `3.0.303.0.WNXCNXM.C07` 环境下，通过 UniXNU 成功构建、刷入并点亮 **macOS 27.3 Beta 26C5035r** 的全流程、核心适配补丁与排障方案。
 
-本方案全程保持原厂 `b` 槽位的 `boot_b`、`vendor_boot_b`、`vbmeta_b` 与 `init_boot_b` 分区零改动，不修改出厂分区表，不回锁 Bootloader，开机时通过 Fastboot 临时引导进入 macOS，随时可重启回到原厂澎湃 OS 或重新刷回官方数据区，大幅降低变砖风险。
+本方案不修改出厂分区表，不改动 `vendor_boot_b`、`vbmeta_b` 与 `init_boot_b`，不回锁 Bootloader。首次调试阶段通过 Fastboot 临时内存引导实现零引导分区改动验证；首次初始化进入桌面后，可将日常启动镜像直接固化刷入 192 MiB 容量的 `boot_b` 分区，从此完全脱离电脑自由关机、重启并自动直进 macOS 桌面，未来需要时也可随时通过 Fastboot 刷回原厂 `boot.img` 恢复澎湃 OS。
 
 ---
 
@@ -203,9 +203,25 @@ fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_init_fixed.img
 3. 倒计时结束后加载 XNU 内核，屏幕顶部出现状态条并滚动内核启动日志，自动完成约 210 GiB APFS Data 卷初始化。
 4. 随后进入 macOS 27.3 Golden Gate 桌面，3048 x 2032 原生分辨率正常点亮。
 
-### 2. 日常重启与开机
+### 2. 固化到 `boot_b` 实现脱离电脑自由开关机，推荐
 
-首次成功进入桌面完成初始化后，**以后每次重启进 Fastboot 启动 macOS，务必使用日常镜像 `macos_v4_daily_fixed.img`，切勿再次使用 `macos_v4_init_fixed.img`，否则其中的 `data-reset=1` 会抹除已有 macOS 数据盘**：
+首次初始化成功进入桌面后，如果不固化引导分区，平板重启后会因原厂 `boot_b` 找不到 Android 数据区而退回 Fastboot。小米平板 6S Pro 国行版 `boot_b` 分区实测容量为 `0xC000000` 即 192 MiB，而日常启动镜像 `macos_v4_daily_fixed.img` 仅 70 MiB，可直接刷入 `boot_b` 持久化，且经实机验证无需修改 `vbmeta_b` 与 `vendor_boot_b` 即可正常离线开机。
+
+> 重要提醒：固化到 `boot_b` 时**务必只刷入 `macos_v4_daily_fixed.img`，绝对不要刷入带 `data-reset=1` 的 `macos_v4_init_fixed.img`**，否则每次开机都会清空你的 macOS 数据盘。
+
+在 Fastboot 模式下确认当前槽位为 `b` 后执行固化并正常重启：
+
+```bash
+fastboot getvar current-slot
+fastboot flash boot_b ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
+fastboot reboot
+```
+
+刷入完成重启后，平板会自动经过 UEFI 与 UniXNU 菜单直接进入 macOS 27.3 桌面。此后可以拔掉数据线，随时关机或重启，按电源键开机即可自动进入 macOS。
+
+### 3. 可选：不覆盖 `boot_b` 的临时内存引导方式
+
+如果暂时不希望改写原厂 `boot_b` 分区，也可以继续在每次进 Fastboot 后使用日常镜像临时引导：
 
 ```bash
 fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
@@ -223,9 +239,14 @@ fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
 ./scripts/sheng-cn-hyperos3/run_v4_boot.sh init
 ```
 
-### 3. 返回原厂澎湃 OS
+### 4. 返回原厂澎湃 OS
 
-由于原厂 `b` 槽位引导分区全程未做任何修改，长按电源键关机后正常开机即可按原厂链路引导。若此前已将 `userdata` 刷为 macOS 根镜像，需回到原厂澎湃 OS 桌面时，在 Recovery 中执行一次清除数据即可恢复 Android 数据分区。
+- 若未固化 `boot_b`：长按电源键关机后进入原厂 Recovery 执行一次清除数据，即可恢复原厂澎湃 OS。
+- 若已将日常镜像固化到 `boot_b`：长按音量下加电源键进入 Fastboot，从对应国行澎湃 OS `3.0.303.0.WNXCNXM` 官方包中提取原厂 `boot.img` 刷回 `boot_b`，随后进入 Recovery 清除数据即可完整还原：
+  ```bash
+  fastboot flash boot_b /path/to/stock_boot.img
+  fastboot reboot recovery
+  ```
 
 ---
 
