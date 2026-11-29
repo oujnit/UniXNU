@@ -318,4 +318,42 @@ sudo chmod 644 /Library/LaunchDaemons/com.local.bootfix.plist
 | 苹果妙控板被识别成普通鼠标，无手势或无法物理按压 | 内核缺少 `AppleTopCaseDriverV2` 与 `AppleActuatorDriver` | 应用 `unixnu-sheng-actuator-cstring.patch` 腾出 cstring 空间，并在 `profile.toml` 启用三大妙控板驱动重新构建内核 |
 | 第三方蓝牙键盘反复弹出「键盘设置助理」且无法识别 | 键盘未报国家代码且 `/Library/Preferences/com.apple.keyboardtype.plist` 缺少该设备记录 | 通过 `ioreg` 查出 `ProductID`、`VendorID` 与 `CountryCode`，用 `PlistBuddy` 写入 `PID-VID-CC = 40` 即 ANSI 布局并刷新 `cfprefsd` |
 | 按实体电源键无法息屏休眠 | 未传 `platform-sleep=1`，内核维持设备树默认 `sleep-disabled=1` | 在日常镜像启动参数中加入 `platform-sleep=1` 开启 `ArmCpu` 与 `ShengSleep` 睡眠唤醒源 |
+| 按电源键熄屏后轻碰屏幕仍会唤醒 | `TouchProbe.cpp` 仅检查磁吸键盘盖合盖状态，未接入背光熄灭或准备入睡门控；后台软件拦截空闲深睡时更易出现 | 退出阻止系统空闲睡眠的后台程序或合上磁吸键盘盖缓解；如需彻底根治，需在 `AppleARMBacklight.cpp`、`TouchProbe.cpp` 与 `NativeHidInput.cpp` 接入背光灭亮与睡眠门控 |
+| UU远程连接平板一直卡在加载画面 | `UURemoteServer` 撞上 `NativeAdrenoMetal` 下的 `HDRImageConverter_Metal` 空指针崩溃，且 `ScreenCaptureKit` 连续录屏流返回 0 帧 | 改用 macOS 自带「屏幕共享」即 VNC 或支持纯软编的远程工具，或在 UU远程中关闭硬件编码与 HDR 并排除代理干扰 |
+| 启动盘名称显示长串测试版卷标且桌面常驻 `Data` 磁盘图标 | 根目录 `/` 挂载只读封存卷 `FizzSeedUpdate26C5035r.arm64eSystemCryptex` 与 `.vroot` 校验绑定不可改名；225.5 GB `Data` 卷被识别为外置磁盘 | 切勿修改系统卷标也不要推出 `Data` 卷；在访达设置中取消勾选显示「外置磁盘」与「硬盘」即可隐藏图标 |
 | 系统日常掉帧、发烫或 CPU 空闲居高不下 | 120 Hz 帧预算过紧、`com.apple.msrpc.netlogon` 死循环吃单核，且 `log=1` 每 2 秒刷盘 | 日常镜像启用 `vsync=60 vsync-fixed=1`、`audio=4`、`log=0`，部署 `com.local.bootfix.plist` 强制清除 `netlogon`，优先使用静态壁纸与 2 倍整数缩放 `1524 x 1016` |
+
+---
+
+## 八、当前已知功能边界与双系统共存评估
+
+### 1. 当前功能缺失与受限清单
+
+- **硬件层缺失**：前后内置摄像头未移植，内核已禁用 `cameracaptured`，视频通话需外接 USB UVC 摄像头；无侧边指纹识别、无重力与光线传感器自动旋屏调光、无 Type-C DP Alt Mode 外接显示器输出、无原装手写笔压感与悬停。
+- **苹果生态与安全受限**：无 Rosetta 2，只能运行原生 ARM64 软件；无硬件安全隔区 SEP，不支持 FileVault 全盘加密、Apple Pay 与部分硬解 DRM 流媒体；不支持系统在线 OTA 升级；不支持隔空投送 AirDrop、接力 Handoff、随航、通用剪贴板与 iPhone 镜像。
+- **图形与编解码边界**：实机已验证 `/chosen/text-fixups` 命中 8 位 BGRA 直出与 `gpu-owned-coherent=1`，桌面主流快速路径已基本吃满，可按需在插电闲置时运行系统自带 `Shader Cache.app` 预热原生着色器。但高通 VPU 仅验证支持 H.264 与 HEVC 硬解，在线视频切到 AV1 或 VP9 会回退 CPU 软解；同时 GPU 沙盒补丁 `zzw-native-adreno-sandbox-grant` 仅做 16 字节精确进程名匹配而不支持通配符，沙盒内浏览器辅助进程可能回退软合成。
+
+### 2. 澎湃 OS 3 与 macOS 27.3 双系统共存可行性结论
+
+经过对 `UniXNU`、`UniXNU-sheng` 与 `uefi-sheng` 三套源码及高通 SM8550 实机记录的全面评估，结论如下：**「两套系统存储隔离共存」完全可行，但「每次按电源键都在平板本地弹出同一个免电脑菜单，自由选择进入 macOS 或澎湃 OS」目前条件尚不具备。**
+
+#### 为什么暂不具备免电脑双向开机菜单条件
+
+1. **当前 UEFI 无法安全改写 A/B 槽位**：`uefi-sheng` 默认设置 `SHENG_VENDOR_HW=0`，未装载高通 `UFSDxe`，历史上开启厂商硬件驱动会在 `ClockDxe` 黑屏，因此 UniXNU 图形菜单目前只能读内存负载，不能向 UFS LUN 4 的 GPT 属性位安全写入切槽状态。
+2. **切槽进澎湃 OS 后会绕过菜单**：一旦活动槽切到澎湃 OS，下次正常开机由高通 ABL 直接进入澎湃 OS，不会经过 `boot_b` 中的 UniXNU 菜单；在不 Root 澎湃 OS 的情况下，原厂系统内没有开放给普通应用的写槽接口，切回 macOS 仍需借助主机执行 `fastboot set_active`。
+3. **单槽 UEFI 直接链式引导澎湃 OS 3 工程量过大**：国行澎湃 OS 3 依赖 GKI v4、`vendor_boot`、`init_boot`、DTBO 与 AVB 2.0 联合装载，现有 `UniXNUPkg` 无法直接作为 Android 引导器加载原厂 `boot.img`。
+4. **两条替代存储捷径已从源码排除**：当前 `SourceStorage` 启动期写死走内置 UFS，不支持外置 USB-C 固态硬盘启动 macOS；XNU 启动早期也不解析 Android FBE 加密与 F2FS 文件系统，无法在澎湃 OS `userdata` 内用镜像文件裸机启动。
+
+#### 目前最稳妥的双系统共存路线
+
+- **存储隔离方式**：修改 UFS LUN 0 的 GPT 分区表，缩短 `userdata` 末端留给澎湃 OS，从尾部划出约 230 至 250 GB 的独立新分区命名为 `unixnu` 供 macOS 使用。源码层核心只需修改 `UniXNU-sheng/drivers/ShengUfs/RootLayout.h` 中的分区匹配名，并同步调整构建、刷写目标与 4 处诊断读取脚本；注意 `sheng_macos_defconfig` 中的 `CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"` 是构建模式开关，**必须保留原值不可修改**。可复用 `UniXNU/scripts/dual_sys/gpt.py` 做离线 GPT 规划与 CRC 校验。
+- **两种切换模式**：
+  - **最安全单槽模式**：拆出独立 `unixnu` 分区并与澎湃 OS 共存后，将 `boot_b` 刷回原厂澎湃 OS 3 `boot.img`，平时开机直进澎湃 OS，需要用 macOS 时连 Mac 一条 `fastboot boot` 临时引导直进独立 `unixnu` 分区，无需冒补齐国行 `a` 槽的风险。
+  - **双槽互切模式**：先核对国行 `OS3.0.303.0.WNXCNXM` 完整线刷包查清并补齐 `a` 槽分区，让 `a` 槽运行澎湃 OS、`b` 槽固化 macOS，通过 `fastboot set_active` 或澎湃 OS Root 后的切槽工具互相切换。
+
+#### 动手前必须守住的四条防变砖红线
+
+1. **只动 LUN 0 末端，绝不触碰敏感分区**：严禁修改 LUN 4、XBL 所在物理 LUN、UFS Boot LU 标志、RPMB、`persist` 与校准分区。改表前必须通过只读恢复环境将全部可读 LUN 的主备 GPT 完整离机备份，写入 LUN 0 时严格按「先写备份 GPT 并回读校验，再写主 GPT 并回读校验」顺序执行。
+2. **绝不直接运行官方整包脚本去补 `a` 槽**：官方 `flash_all.sh` 与 `flash_all_except_storage.sh` 均会整刷 `super` 并改写双槽启动链，会直接冲毁 `boot_b` 上的 macOS 引导。
+3. **双系统期间关闭澎湃 OS 自动 OTA**：Android Virtual A/B 更新会向非活动槽写入新系统并切换默认启动槽，导致双系统失效。
+4. **始终保持 Bootloader 解锁且勿依赖 EDL 9008 兜底**：小米新机 EDL 受签名与授权限制，任何高危操作前务必先完成第 0 阶段只读取证与全量备份。
