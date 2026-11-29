@@ -73,12 +73,16 @@ def make_daily_payload(src_payload: Path, dst_payload: Path, scratch: Path) -> N
         check=True,
     )
     text = toml_copy.read_text()
-    updated = (
-        text.replace(" data-reset=1", "")
-        .replace("data-reset=1 ", "")
-        .replace("data-reset=1", "")
-    )
-    toml_copy.write_text(updated)
+    lines = []
+    for line in text.splitlines():
+        if line.startswith('args = "'):
+            val = line[len('args = "'):-1]
+            tokens = [t for t in val.split() if t not in ("data-reset=1", "uefi-watchdog=1")]
+            if "touch-poll=1" not in tokens:
+                tokens.append("touch-poll=1")
+            line = f'args = "{" ".join(tokens)}"'
+        lines.append(line)
+    toml_copy.write_text("\n".join(lines) + "\n")
     subprocess.run(
         ["mcopy", "-o", "-i", str(dst_payload), str(toml_copy), "::EFI/UniXNU/unixnu.toml"],
         check=True,
