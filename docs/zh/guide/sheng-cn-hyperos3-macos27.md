@@ -120,9 +120,10 @@ fastboot flash userdata ~/Project/UniXNU-work/UniXNU/out/sheng/macos-27.3-26C503
    cd ~/Project/UniXNU-work/uefi-sheng
    git apply ../UniXNU/patches/sheng-cn-hyperos3/uefi-sheng-cn-hyperos3.patch
    ```
-   该补丁包含两处核心修改：
+   该补丁包含三处核心修改：
    - `BootShim/BootShim.S`：支持 `-DEMBED_SIZE=...` 宏；若 `EMBED_SIZE > 0`，将魔数 `0x444D4152324E5855` 即小端序字符串 `UXN2RAMD`、负载原址 `x1 + FD_SIZE` 与长度 `EMBED_SIZE` 写入保留地址 `0xA75FF000`，执行 `dc cvac` 刷回主存，随后仅拷贝 `SILICIUM_UEFI.fd` 到 `FD_BASE`，绝不覆盖内嵌负载。
-   - `Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c`：增加 `ShengEmbeddedPayload` 与 `ShengProtectStaticInputs`，在 12 GB 静态内存映射中保护 `0xA75FF000` 所指向的嵌入式负载区及 FDT 与 initrd。
+   - `Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c`：增加 `ShengEmbeddedPayload` 与 `ShengProtectStaticInputs`，在 12 GB 静态内存映射中保护 `0xA75FF000` 所指向的嵌入式负载区及 FDT 与 initrd，并将 `DRAM bank 1 low` 收缩至 `0x39000000` 避开国行硬件保护空洞。
+   - `Platforms/Xiaomi/shengPkg/Library/PlatformSecLib/PlatformSec.c` 与 `PlatformSecLib.inf`：在关闭 `SHENG_BOOT_GUARD=0` 的正常开机路径中，主动通过 SPMI 将 PMIC `SDAM 0x48` 寄存器的重启原因位清零，避免旧的 `bootloader` 标志残留导致重启被劫持回 Fastboot。
 
 2. `UniXNU` 侧的 `package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c` 已集成对 `0xA75FF000` 描述符的优先检测：命中 `UXN2RAMD` 且目标地址以 `UNXNFAT1` 开头时直接挂载嵌入式负载；未命中时平滑回退至原有的 `/chosen` initrd 逻辑，完全兼容国际版及其他机型。
 
@@ -154,7 +155,7 @@ python3 ~/Project/UniXNU-work/UniXNU/scripts/sheng-cn-hyperos3/build_v4_embedded
 脚本会产出以下两个约 70 MiB 的镜像：
 
 - `macos_v4_init_fixed.img`：保留 `unixnu.toml` 中的 `data-reset=1`，**仅用于首次开机初始化 APFS 数据盘**。
-- `macos_v4_daily_fixed.img`：已剔除 `data-reset=1` 与 `uefi-watchdog=1`，并加入 `touch-poll=1`，**用于今后所有日常开机与 `boot_b` 固化，既保留全部个人数据，又阻止 XNU 在启动早期将 PMIC 改写为强制回 Fastboot，同时避免 Novatek 触控线程在低功耗休眠下死等 GPIO25 中断导致断触**。
+- `macos_v4_daily_fixed.img`：已剔除 `data-reset=1`，显式写入 `uefi-watchdog=0` 覆盖内核内置的 `PE_builtin_boot_args` 默认值，并加入 `touch-poll=1`，**用于今后所有日常开机与 `boot_b` 固化，既保留全部个人数据，又彻底解除重启回 Fastboot 锁，同时避免 Novatek 触控线程在低功耗休眠下死等 GPIO25 中断导致断触**。
 
 脚本内部关键参数说明：
 
@@ -260,6 +261,6 @@ fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
 | UEFI 交接 XNU 时触发 `Data abort` 且 `FAR 0x8B9D00000` | 国行 3.0.303.0 高段硬件保护空洞起点早于国际版 22 MiB | 应用补丁将 `MemoryMapLib.c` 中 `DRAM bank 1 low` 长度收缩至 `0x39000000` |
 | XNU 启动日志报 `SourceStorage: UFS start failed root step 3` | `userdata` 缺少 `OS.vroot`、`SystemOS.vroot`、`App.vroot` 及 Version 2 `SHNGROOT` 清单 | 运行 `build_vroot_delta.py` 计算并校验三张表，3 秒刷入 `userdata-vroot-delta.simg` |
 | 刷写 `vendor_boot_a` 切 `a` 槽报 `Load Error` | 新机出厂 `a` 槽签名链不完整，不要切到 `a` 槽折腾 | 切回原厂 `b` 槽 `fastboot set_active b`，全程使用零分区改动的嵌入式 `v4` 方案 |
-| 固化 `boot_b` 后，重启或长按电源键仍然自动回到 Fastboot | 默认开启的 `SHENG_BOOT_GUARD=1` 与内核参数 `uefi-watchdog=1` 会在开机时往 PMIC 写入 `bootloader` 重启标志 | 编译 UEFI 时设 `SHENG_BOOT_GUARD=0`，并在日常镜像的 `unixnu.toml` 中移除 `uefi-watchdog=1` 后重新刷入 `boot_b` |
+| 固化 `boot_b` 后，重启或长按电源键仍然自动回到 Fastboot | 存在三层强制回 Fastboot 机制：UEFI 的 `SHENG_BOOT_GUARD=1`、硬件残留的 PMIC `SDAM 0x48` 标志、以及内核 `BootWatchdogPolicy.c` 内置默认参数 `uefi-watchdog=1` | 编译 UEFI 时设 `SHENG_BOOT_GUARD=0` 并应用补丁在 `PlatformSec.c` 清零 `SDAM 0x48`，同时在 `unixnu.toml` 显式写入 `uefi-watchdog=0` 覆盖内置默认值后重新刷入 `boot_b` |
 | 进入桌面使用一段时间后触摸屏突然无反应，键盘正常 | Novatek 触摸线程在 3 秒无触控进入 doze 休眠后无超时死等 GPIO25 中断，漏脉冲后永久挂起 | 在日常镜像的 `unixnu.toml` 启动参数中添加 `touch-poll=1` 切为轮询防睡死模式 |
 | 刚进桌面明显卡顿，或编译着色器时内存吃满 | 首次开机 434 个系统 Metal 着色器库为冷缓存，且 Spotlight 索引与透明毛玻璃特效叠加 | 打开“降低透明度”与“减弱动态效果”，按需暂停 Spotlight 索引，使用“着色器缓存”预热核心系统库 |
