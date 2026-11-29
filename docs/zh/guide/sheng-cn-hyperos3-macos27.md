@@ -1,8 +1,13 @@
 # 小米平板 6S Pro 国行澎湃 OS 3 刷入 macOS 27.3 完整安装指南
 
-本文档完整记录在国行小米平板 6S Pro 12.4，代号 `sheng`，型号 `24018RPACC`，12 GB 内存与 512 GB 存储版本，原厂国行澎湃 OS `3.0.303.0.WNXCNXM.C07` 环境下，通过 UniXNU 成功构建、刷入并点亮 **macOS 27.3 Beta 26C5035r** 的全流程、核心适配补丁与排障方案。
+本文档完整记录在国行小米平板 6S Pro 12.4，代号 `sheng`，型号 `24018RPACC`，12 GB 内存与 512 GB 存储版本，原厂国行澎湃 OS `3.0.303.0.WNXCNXM.C07` 环境下，通过 UniXNU 成功构建、刷入、点亮并深度调优 **macOS 27.3 Beta 26C5035r** 的全流程、核心适配补丁与排障方案。
 
-本方案不修改出厂分区表，不改动 `vendor_boot_b`、`vbmeta_b` 与 `init_boot_b`，不回锁 Bootloader。首次调试阶段通过 Fastboot 临时内存引导实现零引导分区改动验证；首次初始化进入桌面后，可将日常启动镜像直接固化刷入 192 MiB 容量的 `boot_b` 分区，从此完全脱离电脑自由关机、重启并自动直进 macOS 桌面，未来需要时也可随时通过 Fastboot 刷回原厂 `boot.img` 恢复澎湃 OS。
+经过多轮实机验证与调优，当前定版方案已达成以下状态：
+
+- **全量内存解锁**：实机可用内存由默认 6.41 GiB 解锁至 **10.96 GiB**，即 `hw.memsize = 11,765,858,304` 字节，已通过 4 GiB 逐页读写校验零错误。
+- **离线自由开关机**：不修改出厂分区表，不改动 `vendor_boot_b`、`vbmeta_b` 与 `init_boot_b`，不回锁 Bootloader。首次初始化后将日常镜像固化刷入 192 MiB 容量的 `boot_b` 分区，从此脱离电脑自由关机、重启直进 macOS 桌面，约 63 秒上线，随时可刷回原厂 `boot.img` 恢复澎湃 OS。
+- **苹果妙控板完整支持**：内置 `AppleTopCaseDriverV2`、`AppleUSBTopCaseDriver` 与 `AppleActuatorDriver`，完整恢复多指手势、轻点点按以及实体物理按压震动反馈。
+- **日常流畅度调优**：启用 `vsync=60 vsync-fixed=1` 稳帧模式，清除死循环占用单核的 `com.apple.msrpc.netlogon`，空闲时 `WindowServer` 低于 1%，`kernel_task` 约 7%。
 
 ---
 
@@ -45,7 +50,7 @@ fastboot devices
 mkdir -p ~/Project/UniXNU-work
 cd ~/Project/UniXNU-work
 
-git clone --recurse-submodules https://github.com/UniXNU/UniXNU.git
+git clone --recurse-submodules https://github.com/oujnit/UniXNU.git
 git clone --recurse-submodules https://github.com/UniXNU/UniXNU-sheng.git
 git clone --recurse-submodules https://github.com/UniXNU/uefi-sheng.git
 ```
@@ -81,7 +86,51 @@ ln -s "/Volumes/你的外接硬盘名/UniXNU-backup/userdata" ~/Project/UniXNU-w
 
 ---
 
-## 三、执行基础构建
+## 三、应用国行核心适配补丁
+
+在执行构建前，先应用针对国行澎湃 OS `3.0.303.0`、12 GB 全内存解锁与苹果妙控板驱动的三份补丁。
+
+### 1. 应用 `uefi-sheng` 国行与 10.96 GiB 内存补丁
+
+```bash
+cd ~/Project/UniXNU-work/uefi-sheng
+git apply ../UniXNU/patches/sheng-cn-hyperos3/uefi-sheng-cn-hyperos3.patch
+```
+
+该补丁涵盖四项底层适配：
+
+- **嵌入式 `UNXNFAT1` 负载引导**：修改 `BootShim/BootShim.S`，支持 `-DEMBED_SIZE=...` 宏；若 `EMBED_SIZE > 0`，将魔数 `0x444D4152324E5855` 即小端序字符串 `UXN2RAMD`、负载原址 `x1 + FD_SIZE` 与长度 `EMBED_SIZE` 写入保留地址 `0xA75FF000`，刷回主存后仅拷贝 `SILICIUM_UEFI.fd` 至 `FD_BASE`，绝不覆盖内嵌负载。
+- **国行 12 GB 高段拆分内存合并与全量解锁**：实机探测表明国行 12 GB ABL 将高段 9 GiB 连续内存拆成了相邻两段 `0x8C0000000..0x980000000` 与 `0x980000000..0xB00000000`，导致原版 `MemoryMapLib.c` 单条跨度校验失败并回退 6.41 GiB 静态表。补丁新增 `ShengSortMerge` 排序归并，将高段上限提升至 `0xB00000000`，同时在动态与静态路径双重保护 `ADSP DMA`、`MPSS DSM` 以及国行始于 `0x8B9D00000` 的硬件保护空洞，完整解锁 **10.96 GiB** 可用物理内存。
+- **嵌入式负载与 FDT 保护**：新增 `ShengEmbeddedPayload` 与 `ShengProtectStaticInputs`，防止 UEFI 内存分配器覆写内嵌 `UNXNFAT1` 负载、FDT 与 initrd。
+- **清零 PMIC 重启原因标志**：修改 `PlatformSec.c` 与 `PlatformSecLib.inf`，在 `SHENG_BOOT_GUARD=0` 的正常开机路径中主动通过 SPMI 清零 PMIC `SDAM 0x48` 寄存器，避免旧的 `bootloader` 标志残留导致重启被劫持回 Fastboot。
+
+### 2. 应用 `DarwinBoot` 10 GiB 主窗口补丁
+
+```bash
+cd ~/Project/UniXNU-work/UniXNU/drivers/DarwinBoot
+git apply ../../patches/sheng-cn-hyperos3/darwinboot-10g-window.patch
+```
+
+将 `DarwinBootPkg/Driver/WindowSize.h` 中的主窗口解析上限由 `0x200000000ULL` 提升至 `0x280000000ULL` 即 10 GiB。本仓库的 `scripts/unixnu/devicetree.py` 与 `patches/xnu-12377/native-4k-bootstrap-capacity.patch` 已同步将主窗口设为 10 GiB 并将 4 KiB 原生页表 `BOOTSTRAP_TABLE_SIZE` 由 16 页扩至 32 页，实测 10 GiB 主窗口仅占用 23 页，余量充裕。
+
+### 3. 应用 `UniXNU-sheng` 妙控板内核空间补丁
+
+```bash
+cd ~/Project/UniXNU-work/UniXNU-sheng
+git apply ../UniXNU/patches/sheng-cn-hyperos3/unixnu-sheng-actuator-cstring.patch
+```
+
+原版内置内核未包含苹果妙控板 `VendorID 76, ProductID 613` 所需的 `AppleTopCaseDriverV2`、`AppleUSBTopCaseDriver` 与物理按压震动驱动 `AppleActuatorDriver`，直接追加会触发 `__PRELINK_TEXT` 空间不足。该补丁在 `package/BootLog.c` 中将日常不开启的 `log_gpu_on` 固定为编译期 `0`，从 `__TEXT,__cstring` 稳定释放 6,061 字节，使三大驱动完整装入 32 页内核并达成 `missing=0, stubbed=0`。本仓库的 `profiles/os/macos-27.3-26C5035r/profile.toml` 已预置这三个驱动根项。
+
+### 4. 关闭 `SHENG_BOOT_GUARD` 以支持 `boot_b` 离线固化
+
+如果计划将日常镜像固化到 `boot_b` 实现脱离电脑自由开关机，请在编译 UEFI 固件前将 `UniXNU-sheng/board.toml` 中的 `"SHENG_BOOT_GUARD"` 设为 `"0"`，否则 UEFI 会在每次开机时向 PMIC 写入 `bootloader` 标志，导致后续重启和长按电源键都会被强行送回 Fastboot。
+
+---
+
+## 四、执行构建与国行四项成品适配
+
+### 1. 执行基础构建与固件重编
 
 进入 `UniXNU` 目录，运行官方构建流程，产出内核补丁、驱动套件、`payload.img` 引导盘以及 `userdata-root.img` 根文件系统镜像：
 
@@ -90,8 +139,16 @@ cd ~/Project/UniXNU-work/UniXNU
 ./unixnu build
 ```
 
-构建完成后确认以下关键产物已存在：
+若中途调整了 `uefi-sheng` 补丁或 `SHENG_BOOT_GUARD`，可单独快速重编 UEFI 固件：
 
+```bash
+cd ~/Project/UniXNU-work/UniXNU
+/opt/homebrew/bin/python3 ./unixnu build firmware --os macos-27 --skip-preflight
+```
+
+确认以下关键产物已生成：
+
+- UEFI 固件：`uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd`，大小为 `0x300000` 字节
 - 引导负载镜像：`UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img`
 - 根分区原始镜像：`UniXNU/out/sheng/macos-27.3-26C5035r/userdata/userdata-root.img`
 - 根分区描述文件：`UniXNU/out/sheng/macos-27.3-26C5035r/userdata/userdata-root.json`
@@ -103,48 +160,9 @@ cd ~/Project/UniXNU-work/UniXNU
 fastboot flash userdata ~/Project/UniXNU-work/UniXNU/out/sheng/macos-27.3-26C5035r/userdata/userdata-root.img
 ```
 
----
+### 2. 打包 `header_version = 4` 嵌入式引导镜像
 
-## 四、针对国行澎湃 OS 3.0.303.0 的四大核心适配
-
-直接按国际版默认 `header_version = 0` 流程在国行澎湃 OS `3.0.303.0` 上启动会连续触发四个硬件与固件级限制。必须按以下四步完成适配，方可稳定进入桌面。
-
-### 适配 1：通过嵌入式 `UNXNFAT1` 绕过 GKI v4 忽略 ramdisk 的限制
-
-**问题根因**：国行澎湃 OS `3.0.303.0` 的 ABL 引导器强制要求 `boot.img` 使用 `header_version = 4`，拒绝所有 `header_version = 0` 镜像并在 0.174 秒内退回 Fastboot。同时按 GKI v4 规范，ABL 会完全忽略 `boot.img` 自带的 `ramdisk` 字段，导致 UEFI 启动后找不到 `SHENGESP` 而提示 `no boot entry found`。
-
-**解决思路**：不改动任何 `vendor_boot` 或 `a/b` 槽位，而是将约 73 MB 压缩后的 `UNXNFAT1` 格式 `payload.img` 直接拼接在 `BootShim + SILICIUM_UEFI.fd` 末尾，整体 gzip 压缩塞入 `header_version = 4` 的 `kernel` 段。ABL 解压加载后，由 `BootShim.S` 将内嵌负载的物理地址和长度写入 UEFI 保留区 `0xA75FF000`，再由 `UniXNURamDiskDxe.c` 直接识别挂载为 `SHENGESP`。
-
-1. 应用本仓库提供的 `uefi-sheng` 补丁，位于 `patches/sheng-cn-hyperos3/uefi-sheng-cn-hyperos3.patch`：
-   ```bash
-   cd ~/Project/UniXNU-work/uefi-sheng
-   git apply ../UniXNU/patches/sheng-cn-hyperos3/uefi-sheng-cn-hyperos3.patch
-   ```
-   该补丁包含三处核心修改：
-   - `BootShim/BootShim.S`：支持 `-DEMBED_SIZE=...` 宏；若 `EMBED_SIZE > 0`，将魔数 `0x444D4152324E5855` 即小端序字符串 `UXN2RAMD`、负载原址 `x1 + FD_SIZE` 与长度 `EMBED_SIZE` 写入保留地址 `0xA75FF000`，执行 `dc cvac` 刷回主存，随后仅拷贝 `SILICIUM_UEFI.fd` 到 `FD_BASE`，绝不覆盖内嵌负载。
-   - `Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c`：增加 `ShengEmbeddedPayload` 与 `ShengProtectStaticInputs`，在 12 GB 静态内存映射中保护 `0xA75FF000` 所指向的嵌入式负载区及 FDT 与 initrd，并将 `DRAM bank 1 low` 收缩至 `0x39000000` 避开国行硬件保护空洞。
-   - `Platforms/Xiaomi/shengPkg/Library/PlatformSecLib/PlatformSec.c` 与 `PlatformSecLib.inf`：在关闭 `SHENG_BOOT_GUARD=0` 的正常开机路径中，主动通过 SPMI 将 PMIC `SDAM 0x48` 寄存器的重启原因位清零，避免旧的 `bootloader` 标志残留导致重启被劫持回 Fastboot。
-
-2. `UniXNU` 侧的 `package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c` 已集成对 `0xA75FF000` 描述符的优先检测：命中 `UXN2RAMD` 且目标地址以 `UNXNFAT1` 开头时直接挂载嵌入式负载；未命中时平滑回退至原有的 `/chosen` initrd 逻辑，完全兼容国际版及其他机型。
-
-### 适配 2：修复国行 12 GB 硬件内存保护空洞
-
-**问题根因**：实机测试中，国行澎湃 OS `3.0.303.0` 高段不可访问硬件保护空洞始于 `0x8B9D00000`，比国际版记录的 `0x8BB300000` 提前了 22 MiB。若按原映射清理高段内存，在 `DarwinFlush` 阶段会触发 `Data abort: Synchronous external abort at FAR 0x8B9D00000`。
-
-**解决方式**：上述 `uefi-sheng-cn-hyperos3.patch` 已同步将 `MemoryMapLib.c` 中 `DRAM bank 1 low` 的长度由 `0x3B300000` 收缩至 `0x39000000`，彻底避开 `0x8B9D00000` 空洞。
-
-完成补丁应用后，重新编译 `uefi-sheng` 固件。如果计划后续将日常镜像固化到 `boot_b` 实现离线自由关机与重启，务必在编译时将 `UniXNU-sheng/board.toml` 中的 `"SHENG_BOOT_GUARD"` 临时设为 `"0"`，否则 UEFI 里的 `ShengPlatformSecLib.c` 会在每次开机时往 PMIC 写入 `bootloader` 标志，导致之后无论正常重启还是长按电源键都会被强行送回 Fastboot：
-
-```bash
-cd ~/Project/UniXNU-work/UniXNU
-/opt/homebrew/bin/python3 ./unixnu build firmware --os macos-27 --skip-preflight
-```
-
-确认最新产物 `~/Project/UniXNU-work/uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd` 生成且大小为 `0x300000` 字节。
-
-### 适配 3：打包 `header_version = 4` 嵌入式首次初始化与日常启动镜像
-
-运行打包脚本 `scripts/sheng-cn-hyperos3/build_v4_embedded_boot.py`，一次生成两个经过完整性校验的 `v4` 嵌入式引导镜像：
+国行澎湃 OS `3.0.303.0` 的 ABL 强制要求 `boot.img` 使用 `header_version = 4` 且忽略独立 `ramdisk` 字段。运行 `scripts/sheng-cn-hyperos3/build_v4_embedded_boot.py`，一次生成首次初始化与日常固化两个经过完整性校验的 `v4` 嵌入式引导镜像：
 
 ```bash
 python3 ~/Project/UniXNU-work/UniXNU/scripts/sheng-cn-hyperos3/build_v4_embedded_boot.py \
@@ -152,23 +170,26 @@ python3 ~/Project/UniXNU-work/UniXNU/scripts/sheng-cn-hyperos3/build_v4_embedded
   --out-dir ~/Project/UniXNU-work/v4-boot
 ```
 
-脚本会产出以下两个约 70 MiB 的镜像：
+脚本会产出两个镜像：
 
 - `macos_v4_init_fixed.img`：保留 `unixnu.toml` 中的 `data-reset=1`，**仅用于首次开机初始化 APFS 数据盘**。
-- `macos_v4_daily_fixed.img`：已剔除 `data-reset=1`，显式写入 `uefi-watchdog=0` 覆盖内核内置的 `PE_builtin_boot_args` 默认值，并加入 `touch-poll=1`，**用于今后所有日常开机与 `boot_b` 固化，既保留全部个人数据，又彻底解除重启回 Fastboot 锁，同时避免 Novatek 触控线程在低功耗休眠下死等 GPIO25 中断导致断触**。
+- `macos_v4_daily_fixed.img`：已剔除 `data-reset=1`，显式写入以下日常优化启动参数，**用于今后所有日常开机与 `boot_b` 固化**：
+  - `uefi-watchdog=0`：覆盖内核内置的 `PE_builtin_boot_args` 默认值，解除重启回 Fastboot 锁。
+  - `touch-poll=1`：将 Novatek 触摸线程切为轮询模式，避免休眠漏中断导致触控睡死。
+  - `vsync=60 vsync-fixed=1`：将全局刷新率锁定在 60 Hz 稳帧，帧预算从 8.33 ms 翻倍至 16.67 ms，显著缓解 Metal 到 Vulkan 再到 Turnip 翻译层下的掉帧卡顿；如需改回 120 Hz，打包时传 `--vsync 120` 即可。
 
-脚本内部关键参数说明：
+脚本内部关键参数：
 
 - `FD_BASE = 0xA7100000`，`FD_SIZE = 0x300000`
 - `BootShim.S` 编译附加 `-DREQUIRES_KERNEL_HEADER=1 -DEMBED_SIZE=<压缩负载字节数>`
 - 镜像内核流由 `BootShim + SILICIUM_UEFI.fd + 压缩后的 UNXNFAT1` 顺序拼接并经 gzip 压缩构成
 - `mkbootimg.py` 使用 `--header_version 4 --os_version 16.0.0 --os_patch_level 2026-11`，不传 `--ramdisk`
 
-### 适配 4：补齐 `userdata` 缺失的三张 `.vroot` 完整性哈希表
+### 3. 补齐 `userdata` 缺失的三张 `.vroot` 完整性哈希表
 
-**问题根因**：macOS 27.3 的 `SourceStorage` 启动校验采用 header-only 策略，要求 `userdata` 头部为 Version 2 `SHNGROOT` 清单并包含 `OS.vroot`、`SystemOS.vroot`、`App.vroot` 三个 1 MiB 对齐的对象，且每张表的 SHA-256 必须与官方策略头 `UniXNU-sheng/scripts/policies/macos-27.3-26C5035r/{OS,SystemOS,App}/manifest.header.bin` 偏移 88 字节处严格一致。若 `userdata-root.json` 中 `"objects"` 为空，XNU 内核启动时会报 `SourceStorage: UFS start failed root step 3: root window preparation failed`。
+macOS 27.3 的 `SourceStorage` 启动校验采用 header-only 策略，要求 `userdata` 头部为 Version 2 `SHNGROOT` 清单并包含 `OS.vroot`、`SystemOS.vroot`、`App.vroot` 三个 1 MiB 对齐的对象。若 `userdata-root.json` 中 `"objects"` 为空，内核会报 `SourceStorage: UFS start failed root step 3: root window preparation failed`。
 
-**解决方式**：无需重新打包或重刷 16 GiB 全量镜像。运行 `scripts/sheng-cn-hyperos3/build_vroot_delta.py`，从 `userdata-root.img` 流式计算三张 4 KiB 块级 SHA-256 哈希表，100% 通过官方策略头校验后，输出仅约 133 MiB 的 Android Sparse 增量刷机包 `userdata-vroot-delta.simg`。该增量包只覆盖块 0 的 Version 2 `SHNGROOT` 清单与镜像末尾的 133 MiB，中间约 16.27 GiB 原数据全部以 `DONT_CARE` 跳过，约 3 秒即可刷完：
+运行 `scripts/sheng-cn-hyperos3/build_vroot_delta.py` 流式计算三张 4 KiB 块级 SHA-256 哈希表，输出仅约 133 MiB 的 Android Sparse 增量刷机包 `userdata-vroot-delta.simg`，约 3 秒即可刷完：
 
 ```bash
 python3 ~/Project/UniXNU-work/UniXNU/scripts/sheng-cn-hyperos3/build_vroot_delta.py \
@@ -187,7 +208,7 @@ fastboot reboot bootloader
 
 ---
 
-## 五、首次点亮与日常启动规范
+## 五、首次点亮与固化开机规范
 
 ### 1. 首次初始化开机
 
@@ -199,14 +220,14 @@ fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_init_fixed.img
 
 正常启动过程如下：
 
-1. Fastboot 传输约 70 MiB 镜像后，ABL 在板端解压约 14 至 15 秒。
-2. 进入 UEFI 阶段，日志可见 `UNIXNURAMDISK: using embedded UNXNFAT1 at 0xA8300100` 并自动跳转 UniXNU 菜单。
-3. 倒计时结束后加载 XNU 内核，屏幕顶部出现状态条并滚动内核启动日志，自动完成约 210 GiB APFS Data 卷初始化。
-4. 随后进入 macOS 27.3 Golden Gate 桌面，3048 x 2032 原生分辨率正常点亮。
+1. Fastboot 传输镜像后，ABL 在板端解压约 14 至 15 秒。
+2. 进入 UEFI 阶段，日志可见 `UNIXNURAMDISK: using embedded UNXNFAT1` 并自动跳转 UniXNU 菜单。
+3. 倒计时结束后加载 XNU 内核，自动完成约 210 GiB APFS Data 卷初始化。
+4. 进入 macOS 27.3 桌面，3048 x 2032 原生分辨率正常点亮，可用内存显示约 10.96 GiB。
 
 ### 2. 固化到 `boot_b` 实现脱离电脑自由开关机，推荐
 
-首次初始化成功进入桌面后，如果不固化引导分区，平板重启后会因原厂 `boot_b` 找不到 Android 数据区而退回 Fastboot。小米平板 6S Pro 国行版 `boot_b` 分区实测容量为 `0xC000000` 即 192 MiB，而日常启动镜像 `macos_v4_daily_fixed.img` 仅 70 MiB，可直接刷入 `boot_b` 持久化，且经实机验证无需修改 `vbmeta_b` 与 `vendor_boot_b` 即可正常离线开机。
+小米平板 6S Pro 国行版 `boot_b` 分区实测容量为 `0xC000000` 即 192 MiB，而日常镜像仅约 70 至 91 MiB，可直接刷入 `boot_b` 持久化，无需修改 `vbmeta_b` 与 `vendor_boot_b`。
 
 > 重要提醒：固化到 `boot_b` 时**务必只刷入 `macos_v4_daily_fixed.img`，绝对不要刷入带 `data-reset=1` 的 `macos_v4_init_fixed.img`**，否则每次开机都会清空你的 macOS 数据盘。
 
@@ -218,32 +239,22 @@ fastboot flash boot_b ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
 fastboot reboot
 ```
 
-刷入完成重启后，平板会自动经过 UEFI 与 UniXNU 菜单直接进入 macOS 27.3 桌面。此后可以拔掉数据线，随时关机或重启，按电源键开机即可自动进入 macOS。
+重启完成后即可拔掉数据线，此后随时关机或重启，按电源键开机即可自动直进 macOS 桌面。
 
 ### 3. 可选：不覆盖 `boot_b` 的临时内存引导方式
 
-如果暂时不希望改写原厂 `boot_b` 分区，也可以继续在每次进 Fastboot 后使用日常镜像临时引导：
+如果希望在改镜像或测试新驱动时先零风险验证，可继续用临时引导命令：
 
 ```bash
 fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
 ```
 
-也可直接使用附带的一键脚本 `scripts/sheng-cn-hyperos3/run_v4_boot.sh`，默认即引导 `daily` 日常镜像：
-
-```bash
-./scripts/sheng-cn-hyperos3/run_v4_boot.sh
-```
-
-仅在明确希望清空并重建 macOS 数据盘时，再显式传入 `init` 参数：
-
-```bash
-./scripts/sheng-cn-hyperos3/run_v4_boot.sh init
-```
+也可直接调用附带的一键脚本 `scripts/sheng-cn-hyperos3/run_v4_boot.sh`，默认引导 `daily` 日常镜像，仅在明确需要清空重建数据盘时才传 `init`。
 
 ### 4. 返回原厂澎湃 OS
 
 - 若未固化 `boot_b`：长按电源键关机后进入原厂 Recovery 执行一次清除数据，即可恢复原厂澎湃 OS。
-- 若已将日常镜像固化到 `boot_b`：长按音量下加电源键进入 Fastboot，从对应国行澎湃 OS `3.0.303.0.WNXCNXM` 官方包中提取原厂 `boot.img` 刷回 `boot_b`，随后进入 Recovery 清除数据即可完整还原：
+- 若已固化 `boot_b`：长按音量下加电源键进入 Fastboot，从对应国行澎湃 OS `3.0.303.0.WNXCNXM` 官方包中提取原厂 `boot.img` 刷回 `boot_b`，随后进入 Recovery 清除数据即可完整还原：
   ```bash
   fastboot flash boot_b /path/to/stock_boot.img
   fastboot reboot recovery
@@ -251,16 +262,55 @@ fastboot boot ~/Project/UniXNU-work/v4-boot/macos_v4_daily_fixed.img
 
 ---
 
-## 六、实机常见问题排查速查
+## 六、进入桌面后的日常优化与软件建议
+
+### 1. 彻底禁用死循环占用单核的 `com.apple.msrpc.netlogon`
+
+实机性能排查发现，系统守护进程 `rpcsvchost -launchd netlogon.bundle` 在 macOS 27.3 上容易陷入 100% 单核死循环且无视普通 `SIGTERM` 信号。建议创建 `/Library/LaunchDaemons/com.local.bootfix.plist`，在每次开机时自动修正时区、确保 SSH 可用，并在开机后强制禁用并向 `netlogon` 发送 `SIGKILL` 兜底：
+
+```bash
+sudo tee /Library/LaunchDaemons/com.local.bootfix.plist >/dev/null <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.bootfix</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>defaults write /Library/Preferences/com.apple.timezone.auto Active -bool NO; ln -sf /var/db/timezone/zoneinfo/Asia/Shanghai /etc/localtime 2>/dev/null || true; launchctl enable system/com.openssh.sshd 2>/dev/null || true; launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true; launchctl disable system/com.apple.msrpc.netlogon 2>/dev/null || true; launchctl kill KILL system/com.apple.msrpc.netlogon 2>/dev/null || true; pkill -9 -f "rpcsvchost.*netlogon" 2>/dev/null || true; (sleep 20; launchctl kill KILL system/com.apple.msrpc.netlogon 2>/dev/null || true; pkill -9 -f "rpcsvchost.*netlogon" 2>/dev/null || true) &amp;</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+sudo chown root:wheel /Library/LaunchDaemons/com.local.bootfix.plist
+sudo chmod 644 /Library/LaunchDaemons/com.local.bootfix.plist
+```
+
+### 2. 软件架构选择与浏览器推荐
+
+- **一律选择 Apple 芯片版即 `arm64` 或 `aarch64`**：骁龙 8 Gen 2 平台运行的 UniXNU macOS 为纯原生 ARM64 环境且不含 Rosetta 2，无法运行 Intel x86_64 软件。通过 Homebrew 安装如 `brew install --cask google-chrome clash-verge-rev` 会自动获取原生 ARM64 版本，安装后可执行 `sudo xattr -dr com.apple.quarantine "/Applications/应用名.app"` 清理隔离属性。
+- **在线视频与网页浏览推荐 Google Chrome**：高通 VPU 硬件视频解码本身可稳定零丢帧，但 UniXNU 当前沙盒白名单仅向 `WindowServer` 放行自定义 Adreno GPU 插件，Safari 的 `WebKit.GPU` 沙盒会拦截加载该插件并易触发 600 MB 内存回收导致播放微卡；实测改用原生 ARM64 版 **Google Chrome** 可获得更稳定的网页滑动与视频播放体验。
+- **系统避坑红线**：**切勿在终端运行 `wdutil`**，该工具会触发当前高通 Wi-Fi 驱动内核崩溃重启；避免直接调用未装命令行工具时的 `/usr/bin/python3` 以免频繁弹出 Xcode CLT 安装提示。
+
+---
+
+## 七、实机常见问题排查速查
 
 | 现象 | 原因 | 解决方法 |
 | --- | --- | --- |
 | `fastboot boot` 在 0.2 秒内立刻退回 Fastboot | 镜像使用了 `header_version = 0`，被国行 3.0.303.0 ABL 拒绝 | 改用 `header_version = 4`，并设置 `--os_version 16.0.0 --os_patch_level 2026-11` |
 | 成功进入 UniXNU 界面，但显示 `no boot entry found` | GKI v4 规范下 ABL 忽略 `boot.img` 的 `ramdisk` 字段，未挂载 `SHENGESP` | 使用本指南的嵌入式 `UNXNFAT1` 方案，将压缩负载拼接进内核段并启用 `0xA75FF000` 描述符 |
 | BootShim 阶段死机或卡死 | 若手动将 73 MB 负载强行拷贝至 `0xA8000000`，会覆盖 ABL 解压后尚未拷出的 `SILICIUM_UEFI.fd` | 遵循补丁做法，不搬运负载，直接在 `BootShim.S` 记录原址 `x1 + FD_SIZE` 并在 `MemoryMapLib.c` 保护该内存段 |
-| UEFI 交接 XNU 时触发 `Data abort` 且 `FAR 0x8B9D00000` | 国行 3.0.303.0 高段硬件保护空洞起点早于国际版 22 MiB | 应用补丁将 `MemoryMapLib.c` 中 `DRAM bank 1 low` 长度收缩至 `0x39000000` |
+| UEFI 交接 XNU 时触发 `Data abort` 且 `FAR 0x8B9D00000` | 国行 3.0.303.0 高段硬件保护空洞起点早于国际版 22 MiB | 应用最新 `uefi-sheng-cn-hyperos3.patch` 保护 `0x8B9000000..0x8C0000000` 区间 |
+| 12 GB 机型开机后仅识别 6.41 GiB 内存 | 国行 ABL 将高段 9 GiB 拆成 3 GiB 与 6 GiB 两段，原版单条校验失败回退静态表 | 应用最新 `uefi-sheng-cn-hyperos3.patch` 与 `darwinboot-10g-window.patch`，配合 32 页内核可完整解锁 10.96 GiB |
 | XNU 启动日志报 `SourceStorage: UFS start failed root step 3` | `userdata` 缺少 `OS.vroot`、`SystemOS.vroot`、`App.vroot` 及 Version 2 `SHNGROOT` 清单 | 运行 `build_vroot_delta.py` 计算并校验三张表，3 秒刷入 `userdata-vroot-delta.simg` |
 | 刷写 `vendor_boot_a` 切 `a` 槽报 `Load Error` | 新机出厂 `a` 槽签名链不完整，不要切到 `a` 槽折腾 | 切回原厂 `b` 槽 `fastboot set_active b`，全程使用零分区改动的嵌入式 `v4` 方案 |
-| 固化 `boot_b` 后，重启或长按电源键仍然自动回到 Fastboot | 存在三层强制回 Fastboot 机制：UEFI 的 `SHENG_BOOT_GUARD=1`、硬件残留的 PMIC `SDAM 0x48` 标志、以及内核 `BootWatchdogPolicy.c` 内置默认参数 `uefi-watchdog=1` | 编译 UEFI 时设 `SHENG_BOOT_GUARD=0` 并应用补丁在 `PlatformSec.c` 清零 `SDAM 0x48`，同时在 `unixnu.toml` 显式写入 `uefi-watchdog=0` 覆盖内置默认值后重新刷入 `boot_b` |
-| 进入桌面使用一段时间后触摸屏突然无反应，键盘正常 | Novatek 触摸线程在 3 秒无触控进入 doze 休眠后无超时死等 GPIO25 中断，漏脉冲后永久挂起 | 在日常镜像的 `unixnu.toml` 启动参数中添加 `touch-poll=1` 切为轮询防睡死模式 |
-| 刚进桌面明显卡顿，或编译着色器时内存吃满 | 首次开机 434 个系统 Metal 着色器库为冷缓存，且 Spotlight 索引与透明毛玻璃特效叠加 | 打开“降低透明度”与“减弱动态效果”，按需暂停 Spotlight 索引，使用“着色器缓存”预热核心系统库 |
+| 固化 `boot_b` 后，重启或长按电源键仍然自动回到 Fastboot | 存在三层强制回 Fastboot 机制：UEFI 的 `SHENG_BOOT_GUARD=1`、PMIC `SDAM 0x48` 残留标志与内核内置默认 `uefi-watchdog=1` | 编译 UEFI 时设 `SHENG_BOOT_GUARD=0` 并应用补丁清零 `SDAM 0x48`，日常镜像显式写入 `uefi-watchdog=0` 后重刷 `boot_b` |
+| 进入桌面使用一段时间后触摸屏突然无反应，键盘正常 | Novatek 触摸线程在 3 秒无触控进入休眠后死等 GPIO25 中断导致挂起 | 在日常镜像的 `unixnu.toml` 启动参数中添加 `touch-poll=1` 切为轮询防睡死模式 |
+| 苹果妙控板被识别成普通鼠标，无手势或无法物理按压 | 内核缺少 `AppleTopCaseDriverV2` 与 `AppleActuatorDriver` | 应用 `unixnu-sheng-actuator-cstring.patch` 腾出 cstring 空间，并在 `profile.toml` 启用三大妙控板驱动重新构建内核 |
+| 系统日常掉帧、发烫或 CPU 空闲居高不下 | 120 Hz 帧预算在 GPU 翻译层下过紧，且 `com.apple.msrpc.netlogon` 死循环吃满单核 | 日常镜像启用 `vsync=60 vsync-fixed=1` 稳帧，部署 `com.local.bootfix.plist` 强制禁用并清除 `netlogon`，打开“降低透明度”与“减弱动态效果” |

@@ -65,7 +65,7 @@ def compile_embedded_shim(uefi_dir: Path, embed_size: int, scratch: Path) -> byt
     return shim
 
 
-def make_daily_payload(src_payload: Path, dst_payload: Path, scratch: Path) -> None:
+def make_daily_payload(src_payload: Path, dst_payload: Path, scratch: Path, vsync: int = 60) -> None:
     shutil.copyfile(src_payload, dst_payload)
     toml_copy = scratch / "unixnu.toml"
     subprocess.run(
@@ -77,8 +77,16 @@ def make_daily_payload(src_payload: Path, dst_payload: Path, scratch: Path) -> N
     for line in text.splitlines():
         if line.startswith('args = "'):
             val = line[len('args = "'):-1]
-            tokens = [t for t in val.split() if t not in ("data-reset=1", "uefi-watchdog=1", "uefi-watchdog=0", "touch-poll=1")]
-            tokens.extend(["uefi-watchdog=0", "touch-poll=1"])
+            tokens = [
+                t
+                for t in val.split()
+                if t not in ("data-reset=1", "uefi-watchdog=1", "uefi-watchdog=0", "touch-poll=1")
+                and not t.startswith("vsync=")
+                and not t.startswith("vsync-fixed=")
+            ]
+            tokens.extend(["uefi-watchdog=0", "touch-poll=1", f"vsync={vsync}"])
+            if vsync == 60:
+                tokens.append("vsync-fixed=1")
             line = f'args = "{" ".join(tokens)}"'
         lines.append(line)
     toml_copy.write_text("\n".join(lines) + "\n")
@@ -150,6 +158,7 @@ def main() -> None:
     parser.add_argument("--fd", type=Path, default=None, help="Path to SILICIUM_UEFI.fd")
     parser.add_argument("--os-version", default="16.0.0", help="Android boot header os_version")
     parser.add_argument("--os-patch-level", default="2026-11", help="Android boot header os_patch_level")
+    parser.add_argument("--vsync", type=int, default=60, help="Daily image refresh rate in Hz (default: 60 with vsync-fixed=1)")
     args = parser.parse_args()
 
     unixnu_dir = args.work_dir / "UniXNU"
@@ -172,7 +181,7 @@ def main() -> None:
         ramdisk_codec.encode(payload_init, packed_init, uefi_dir, boot_out / "tree")
 
         payload_daily = scratch / "payload-daily.img"
-        make_daily_payload(payload_init, payload_daily, scratch)
+        make_daily_payload(payload_init, payload_daily, scratch, vsync=args.vsync)
         packed_daily = scratch / "ramdisk-daily.packed"
         ramdisk_codec.encode(payload_daily, packed_daily, uefi_dir, boot_out / "tree")
 
