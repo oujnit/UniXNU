@@ -83,8 +83,11 @@ def make_daily_payload(src_payload: Path, dst_payload: Path, scratch: Path, vsyn
                 if t not in ("data-reset=1", "uefi-watchdog=1", "uefi-watchdog=0", "touch-poll=1")
                 and not t.startswith("vsync=")
                 and not t.startswith("vsync-fixed=")
+                and not t.startswith("audio=")
+                and not t.startswith("log=")
+                and not t.startswith("platform-sleep=")
             ]
-            tokens.extend(["uefi-watchdog=0", "touch-poll=1", f"vsync={vsync}"])
+            tokens.extend(["audio=4", "log=0", "uefi-watchdog=0", "touch-poll=1", "platform-sleep=1", f"vsync={vsync}"])
             if vsync == 60:
                 tokens.append("vsync-fixed=1")
             line = f'args = "{" ".join(tokens)}"'

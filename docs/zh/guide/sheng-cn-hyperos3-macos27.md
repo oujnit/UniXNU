@@ -7,7 +7,7 @@
 - **全量内存解锁**：实机可用内存由默认 6.41 GiB 解锁至 **10.96 GiB**，即 `hw.memsize = 11,765,858,304` 字节，已通过 4 GiB 逐页读写校验零错误。
 - **离线自由开关机**：不修改出厂分区表，不改动 `vendor_boot_b`、`vbmeta_b` 与 `init_boot_b`，不回锁 Bootloader。首次初始化后将日常镜像固化刷入 192 MiB 容量的 `boot_b` 分区，从此脱离电脑自由关机、重启直进 macOS 桌面，约 63 秒上线，随时可刷回原厂 `boot.img` 恢复澎湃 OS。
 - **苹果妙控板完整支持**：内置 `AppleTopCaseDriverV2`、`AppleUSBTopCaseDriver` 与 `AppleActuatorDriver`，完整恢复多指手势、轻点点按以及实体物理按压震动反馈。
-- **日常流畅度调优**：启用 `vsync=60 vsync-fixed=1` 稳帧模式，清除死循环占用单核的 `com.apple.msrpc.netlogon`，空闲时 `WindowServer` 低于 1%，`kernel_task` 约 7%。
+- **日常流畅度与续航调优**：启用 `vsync=60 vsync-fixed=1` 稳帧模式、`audio=4` 移除开机 150 秒模拟锁屏测试线程、`log=0` 关闭每 2 秒同步闪存的后台日志、`platform-sleep=1` 启用实体电源键息屏休眠与唤醒，并清除死循环占用单核的 `com.apple.msrpc.netlogon`，空闲时 `WindowServer` 低于 1%，`kernel_task` 约 7%。
 
 ---
 
@@ -177,6 +177,9 @@ python3 ~/Project/UniXNU-work/UniXNU/scripts/sheng-cn-hyperos3/build_v4_embedded
   - `uefi-watchdog=0`：覆盖内核内置的 `PE_builtin_boot_args` 默认值，解除重启回 Fastboot 锁。
   - `touch-poll=1`：将 Novatek 触摸线程切为轮询模式，避免休眠漏中断导致触控睡死。
   - `vsync=60 vsync-fixed=1`：将全局刷新率锁定在 60 Hz 稳帧，帧预算从 8.33 ms 翻倍至 16.67 ms，显著缓解 Metal 到 Vulkan 再到 Turnip 翻译层下的掉帧卡顿；如需改回 120 Hz，打包时传 `--vsync 120` 即可。
+  - `audio=4`：替换默认 `audio=12`，保留完整双声道扬声器与麦克风，同时去除 `0x8` 测试位在开机 150 秒时模拟按一次电源键的测试线程。
+  - `log=0`：日用稳定后关闭每 2 秒向 UFS 闪存刷写同步一次的后台内核日志线程，降低周期唤醒功耗并减少闪存写入。
+  - `platform-sleep=1`：启用 `ArmCpu` 与 `ShengSleep` 平台休眠及唤醒源注册，支持短按实体电源键息屏休眠与再按电源键唤醒。
 
 脚本内部关键参数：
 
@@ -313,4 +316,6 @@ sudo chmod 644 /Library/LaunchDaemons/com.local.bootfix.plist
 | 固化 `boot_b` 后，重启或长按电源键仍然自动回到 Fastboot | 存在三层强制回 Fastboot 机制：UEFI 的 `SHENG_BOOT_GUARD=1`、PMIC `SDAM 0x48` 残留标志与内核内置默认 `uefi-watchdog=1` | 编译 UEFI 时设 `SHENG_BOOT_GUARD=0` 并应用补丁清零 `SDAM 0x48`，日常镜像显式写入 `uefi-watchdog=0` 后重刷 `boot_b` |
 | 进入桌面使用一段时间后触摸屏突然无反应，键盘正常 | Novatek 触摸线程在 3 秒无触控进入休眠后死等 GPIO25 中断导致挂起 | 在日常镜像的 `unixnu.toml` 启动参数中添加 `touch-poll=1` 切为轮询防睡死模式 |
 | 苹果妙控板被识别成普通鼠标，无手势或无法物理按压 | 内核缺少 `AppleTopCaseDriverV2` 与 `AppleActuatorDriver` | 应用 `unixnu-sheng-actuator-cstring.patch` 腾出 cstring 空间，并在 `profile.toml` 启用三大妙控板驱动重新构建内核 |
-| 系统日常掉帧、发烫或 CPU 空闲居高不下 | 120 Hz 帧预算在 GPU 翻译层下过紧，且 `com.apple.msrpc.netlogon` 死循环吃满单核 | 日常镜像启用 `vsync=60 vsync-fixed=1` 稳帧，部署 `com.local.bootfix.plist` 强制禁用并清除 `netlogon`，打开“降低透明度”与“减弱动态效果” |
+| 第三方蓝牙键盘反复弹出「键盘设置助理」且无法识别 | 键盘未报国家代码且 `/Library/Preferences/com.apple.keyboardtype.plist` 缺少该设备记录 | 通过 `ioreg` 查出 `ProductID`、`VendorID` 与 `CountryCode`，用 `PlistBuddy` 写入 `PID-VID-CC = 40` 即 ANSI 布局并刷新 `cfprefsd` |
+| 按实体电源键无法息屏休眠 | 未传 `platform-sleep=1`，内核维持设备树默认 `sleep-disabled=1` | 在日常镜像启动参数中加入 `platform-sleep=1` 开启 `ArmCpu` 与 `ShengSleep` 睡眠唤醒源 |
+| 系统日常掉帧、发烫或 CPU 空闲居高不下 | 120 Hz 帧预算过紧、`com.apple.msrpc.netlogon` 死循环吃单核，且 `log=1` 每 2 秒刷盘 | 日常镜像启用 `vsync=60 vsync-fixed=1`、`audio=4`、`log=0`，部署 `com.local.bootfix.plist` 强制清除 `netlogon`，优先使用静态壁纸与 2 倍整数缩放 `1524 x 1016` |
