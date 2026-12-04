@@ -1,0 +1,146 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 5a41cc1..1827fbb 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -2,12 +2,16 @@ _Head:
+   adr   x1, _Payload    /* Set _Entry address */
+   b     _Start          /* Jump to the real code */
+ 
++#ifndef EMBED_SIZE
++#define EMBED_SIZE 0
++#endif
++
+ #if REQUIRES_KERNEL_HEADER == 1
+ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE + (_Payload - _Head) /* Complete shim and payload */
++  .quad FD_SIZE + (_Payload - _Head) + EMBED_SIZE /* Complete shim, FD and embedded payload */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+@@ -17,6 +21,19 @@ _StackSize:
+ #endif
+ 
+ _Start:
++  /* Record embedded payload descriptor at 0xA75FF000 (end of UEFI FD Reserved) if EMBED_SIZE > 0 */
++  ldr   x7, =EMBED_SIZE
++  cbz   x7, _NoEmbed
++  ldr   x8, =0xA75FF000
++  ldr   x9, =0x444D4152324E5855  /* "UXN2RAMD" little-endian */
++  ldr   x10, =FD_SIZE
++  add   x10, x1, x10             /* physical address of embedded UNXNFAT1 */
++  stp   x9, x10, [x8]
++  str   x7, [x8, #16]
++  dsb   sy
++  dc    cvac, x8
++  dsb   sy
++_NoEmbed:
+   mov   x4, x1
+   ldr   x5, =FD_BASE
+   cmp   x4, x5
+diff --git a/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
+index d3e282f..503abcf 100644
+--- a/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -58,16 +58,16 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   // DRAM between the carveouts above and the Linux reserved-memory table (reservations.json), inside
+   // 0x80000000..0x100000000, which the SMEM RAM partition table lists as SDRAM. UEFI accepted these on hardware.
+   {"DRAM gap 0xC7CC0000", 0xC7CC0000, 0x05040000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+-  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x0B080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  {"DRAM gap 0xCCF80000", 0xCCF80000, 0x03080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  {"ADSP DMA", 0xD0000000, 0x00010000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  {"DRAM gap 0xD0010000", 0xD0010000, 0x04CF0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  {"MPSS DSM", 0xD4D00000, 0x03300000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"DRAM gap 0xE671D000", 0xE671D000, 0x190E3000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   // Second DRAM bank from the SMEM usable-RAM partition table read on the tablet (entries 5 and 6:
+   // 0x880000000 + 1 GiB and 0x8C0000000 + 5 GiB, category SDRAM). DxeCore got a synchronous external abort
+   // clearing memory at 0x8BB300000, so the top of the first entry (to 0x8C0000000) is not given to UEFI.
+-  // A second unit (24018RPACC, 12 GiB, OS3.0.305.0 firmware) took the same abort lower, at 0x8B9D00000, while DxeCore
+-  // cleared 0x8B9D00000..0x8BB300000. Its bootloader's device tree (/memory, read on the tablet) lists
+-  // 0x880000000 + 0x39D00000 and 0x8B9F00000 + 0x1E00000 here and leaves out 0x8B9D00000..0x8B9F00000 and
+-  // 0x8BBD00000..0x8C0000000, so these two entries follow that list. They are right for that unit only.
+-  {"DRAM bank 1 low", 0x880000000, 0x39D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
++  // CN HyperOS 3.0.303.0+ hardware protection hole begins earlier than global 0x8B9D00000.
++  {"DRAM bank 1 low", 0x880000000, 0x39000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"DRAM bank 1 mid", 0x8B9F00000, 0x01E00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   // To the top of DRAM on the 12 GiB unit, 0xB00000000: its boot loader's /memory node, read on 2026-11-14.
+   // 0xA00000000 and above has carried neither the firmware nor a kernel on hardware yet.
+@@ -231,12 +231,29 @@ ShengInitrd (CONST VOID *Fdt, SHENG_RAM_RANGE *Range)
+ }
+ 
+ 
++STATIC BOOLEAN
++ShengEmbeddedPayload (SHENG_RAM_RANGE *Range)
++{
++  CONST UINT64 *Desc = (CONST UINT64 *)(UINTN)0xA75FF000ULL;
++  UINT64 Magic = Desc[0];
++  UINT64 Addr  = Desc[1];
++  UINT64 Size  = Desc[2];
++  if (Magic != 0x444D4152324E5855ULL || Addr == 0 || Size == 0 || Size > 0x20000000ULL ||
++      Addr > MAX_UINT64 - Size - SHENG_PAGE_MASK) {
++    return FALSE;
++  }
++  Range->Base = Addr;
++  Range->End  = Addr + Size;
++  return TRUE;
++}
++
+ VOID
+ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+ {
+   SHENG_RAM_RANGE Free[SHENG_WORK_LIMIT];
+   SHENG_RAM_RANGE Reserved[SHENG_WORK_LIMIT];
+-  SHENG_RAM_RANGE Inputs[2];
++  SHENG_RAM_RANGE Inputs[3];
++  UINTN InputCount = 0;
+   UINTN FreeCount = 0, ReservedCount = 0, Count = 0;
+   INT32 Root, Res, Length, Mpss;
+   CONST VOID *Value;
+@@ -269,9 +286,15 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+   }
+   // When ABL supplies ddr_size, verify it is a sane SM8550 DRAM size; otherwise rely on the
+   // validated /memory bank ranges below (handles ABL rounding quirks or absent ddr_size).
++  if (ShengInitrd (Fdt, &Inputs[InputCount])) {
++    InputCount++;
++  }
++  if (ShengEmbeddedPayload (&Inputs[InputCount])) {
++    InputCount++;
++  }
+   if (!FoundMemory || FreeCount == 0 ||
+       (DdrSize != 0 && (DdrSize < 6 || DdrSize > 24)) ||
+-      !ShengInitrd (Fdt, &Inputs[0])) { return; }
++      InputCount == 0) { return; }
+   for (UINTN I = 0; I < FreeCount; I++) {
+     UINT64 Base = Free[I].Base;
+     UINT64 End = Free[I].End;
+@@ -335,8 +358,8 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+   // Keep the ADSP's fixed DMA buffer and both ABL handoff inputs out of DXE allocations.
+   if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000, 0xd0010000}, SHENG_WORK_LIMIT) ||
+       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
+-  Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
+-  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
++  Inputs[InputCount++] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
++  for (UINTN I = 0; I < InputCount; I++) {
+     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
+           (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0xc00000000ULL))) { return; }
+     Inputs[I].Base &= ~SHENG_PAGE_MASK;
+@@ -388,7 +411,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+         Held.HobOption = HobOnlyNoCacheSetting;
+         CopyMem (Held.Name, "ABL reserved", sizeof ("ABL reserved"));
+         // Boot inputs are explicitly mapped below.
+-        for (UINTN K = 0; K < ARRAY_SIZE (Inputs); K++) {
++        for (UINTN K = 0; K < InputCount; K++) {
+           if (Inputs[K].Base < Keep[J].End && Inputs[K].End > Keep[J].Base) {
+             Held.HobOption = AddMem;
+             break;
+@@ -399,7 +422,7 @@ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+     }
+   }
+   // Map handoff inputs that lie in gaps in the original firmware map.
+-  for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
++  for (UINTN I = 0; I < InputCount; I++) {
+     SHENG_RAM_RANGE Missing[SHENG_WORK_LIMIT] = {Inputs[I]};
+     UINTN MissingCount = 1;
+     for (UINTN J = 0; J < Count; J++) {

@@ -1,0 +1,221 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 328cb35..0bc7f88 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5264,6 +5264,29 @@ private:
+             out.ssa = nir_fcos(&b_, a0());
+             return true;
+         }
++        if (starts_with(op, "air.sincos.") && a0()) {
++            nir_def *sv = nir_fsin(&b_, a0());
++            nir_def *cv = nir_fcos(&b_, a0());
++            if (inst.type_id < cur_mod_->types.size() &&
++                cur_mod_->types[inst.type_id].kind == TypeKind::Struct &&
++                cur_mod_->types[inst.type_id].fields.size() == 2u) {
++                out.is_agg = true;
++                out.agg.resize(2u);
++                out.agg[0].type_id = cur_mod_->types[inst.type_id].fields[0];
++                out.agg[0].ssa = sv;
++                out.agg[1].type_id = cur_mod_->types[inst.type_id].fields[1];
++                out.agg[1].ssa = cv;
++                return true;
++            }
++            if (args.size() >= 2u && args[1].is_ptr) {
++                AirVal cval{};
++                cval.type_id = inst.type_id;
++                cval.ssa = cv;
++                if (!lower_store(args[1].ptr, cval, 4u)) return false;
++                out.ssa = sv;
++                return true;
++            }
++        }
+         if (starts_with(op, "air.tan.") && a0()) {
+             out.ssa = nir_fdiv(&b_, nir_fsin(&b_, a0()), nir_fcos(&b_, a0()));
+             return true;
+@@ -6132,6 +6155,7 @@ private:
+                         if (p.null_tex_cond) return p.null_tex_cond;
+                         switch (p.kind) {
+                             case PtrKind::Invalid:
++                            case PtrKind::PredicatedOff:
+                                 return nir_imm_true(&b_);
+                             case PtrKind::Texture:
+                                 return nir_imm_bool(&b_, p.is_null_tex);
+@@ -6166,11 +6190,13 @@ private:
+                     if (inst.opcode == 32 || inst.opcode == 33) {
+                         const bool is_ne = (inst.opcode == 33);
+                         auto cmp_ptrs_eq = [&](auto &self, const PointerRef &a, const PointerRef &b) -> nir_def * {
+-                            if (a.kind == PtrKind::Invalid && b.kind == PtrKind::Invalid) {
++                            const bool a_null_kind = (a.kind == PtrKind::Invalid || a.kind == PtrKind::PredicatedOff);
++                            const bool b_null_kind = (b.kind == PtrKind::Invalid || b.kind == PtrKind::PredicatedOff);
++                            if (a_null_kind && b_null_kind) {
+                                 return nir_imm_true(&b_);
+                             }
+-                            if (a.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, b);
+-                            if (b.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, a);
++                            if (a_null_kind) return ptr_is_null(ptr_is_null, b);
++                            if (b_null_kind) return ptr_is_null(ptr_is_null, a);
+                             if (a.kind == PtrKind::Selected && a.sel_cond && a.sel_true && a.sel_false) {
+                                 PointerRef at = *a.sel_true, af = *a.sel_false;
+                                 if (!at.byte_offset) at.byte_offset = a.byte_offset;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index e940680..f9ddbb6 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v22-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v23-a750r3-halfconst-depthmip+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -237,6 +237,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+     }
++    // Vertex and fragment functions compile independently, then share the pipeline constant file.
++    // Give each stage half the budget, aligned to the hardware's four-vec4 allocation unit.
++    const uint16_t graphics_stage_limit = (ctx->ir3->max_const_pipeline / 2u) & ~3u;
++    ctx->ir3->max_const_geom = std::min(ctx->ir3->max_const_geom, graphics_stage_limit);
++    ctx->ir3->max_const_frag = std::min(ctx->ir3->max_const_frag, graphics_stage_limit);
+     if (ctx->ir3->gen >= 7) {
+         // Adreno 750 (0x43051401) hardware hazard: Mesa's gen7 delay_slots (non_alu=5,
+         // cat3_src2_read=1) schedules mismatched-size full->half forwarding into mad.f16 src2
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2e75f6e..783aa52 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6638,6 +6638,7 @@ static void nm_v2_register_spi_protocols(void);
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
++    NSArray<NMV2Texture *> *_tiledDepthMipLevels;
+     uint16_t _nmPixelFormat;
+     uint16_t _layout;
+     BOOL _gpuReadOnly;
+@@ -9736,17 +9737,38 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
+             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+             return nil;
+         }
++    } else if (_tiledDepthMipLevels && levelRange.location > 0) {
++        if (levelRange.length != 1 || sliceRange.location != 0 || sliceRange.length != 1 ||
++            textureType != MTLTextureType2D || (levelRange.location - 1) >= _tiledDepthMipLevels.count) {
++            return nil;
++        }
++        NMV2Texture *level = _tiledDepthMipLevels[levelRange.location - 1];
++        NMV2Texture *view = (NMV2Texture *)[level newTextureViewWithPixelFormat:pixelFormat
++                                                                    textureType:textureType
++                                                                         levels:NSMakeRange(0, 1)
++                                                                         slices:sliceRange
++                                                                        swizzle:swizzle];
++        if (view) {
++            view->_parentTexture = self;
++            view->_parentRelativeLevel = levelRange.location;
++            view->_baseMipLevel = _baseMipLevel + levelRange.location;
++        }
++        return view;
+     } else if (_layout == NM_LAYOUT_TILED_6_3) {
+         // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+         const BOOL fullSurface =
+             (levelRange.location == 0 && levelRange.length == parentMips &&
+              sliceRange.location == 0 && sliceRange.length == parentSlices);
+         const BOOL sliceView =
+-            (levelRange.location == 0 && levelRange.length == 1 && parentMips == 1 &&
++            (levelRange.location == 0 && levelRange.length == 1 &&
++             (parentMips == 1 || _tiledDepthMipLevels != nil) &&
+              sliceRange.length >= 1 && _layerSizeBytes > 0u);
+         if (!fullSurface && !sliceView) {
+             return nil;
+         }
++        if (fullSurface && _tiledDepthMipLevels != nil) {
++            hwMips = 1u;
++        }
+         if (isX32Stencil8View || isD32PlaneView) {
+             const uint32_t sCnt = (_desc.sampleCount > 1) ? (uint32_t)_desc.sampleCount : 1u;
+             NmA740Tiled63Layout d32L{}, s8L{};
+@@ -9878,6 +9900,19 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
+     view->_minLodClamp = minLod;
+     view->_mipLayout = _mipLayout;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
++    if (_tiledDepthMipLevels && levelRange.location == 0 && levelRange.length == parentMips) {
++        NSMutableArray<NMV2Texture *> *subViews = [NSMutableArray arrayWithCapacity:_tiledDepthMipLevels.count];
++        for (NMV2Texture *subLvl in _tiledDepthMipLevels) {
++            NMV2Texture *sv = (NMV2Texture *)[subLvl newTextureViewWithPixelFormat:pixelFormat
++                                                                       textureType:textureType
++                                                                            levels:NSMakeRange(0, 1)
++                                                                            slices:sliceRange
++                                                                           swizzle:swizzle];
++            if (!sv) return nil;
++            [subViews addObject:sv];
++        }
++        view->_tiledDepthMipLevels = [subViews copy];
++    }
+     view->_nmPixelFormat = viewFmt;
+     view->_layout = _layout;
+     view->_gpuReadOnly = _gpuReadOnly;
+@@ -16971,7 +17006,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+         depthRawTex = depthAtt.texture;
+         depthRawLevel = depthAtt.level;
+         depthRawSlice = depthAtt.slice;
+-        if (depthAtt.level > 0 || depthAtt.slice > 0) {
++        if (depthAtt.level > 0 || depthAtt.slice > 0 || dtex->_tiledDepthMipLevels) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+@@ -17074,7 +17109,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+             return nil;
+         }
+         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+-        if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
++        if (stencilAtt.level > 0 || stencilAtt.slice > 0 || stex->_tiledDepthMipLevels) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+@@ -24497,8 +24532,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+ 
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
++        if (is3D || (mips > 1 && (desc.textureType != MTLTextureType2D || sampleCount != 1 || layers != 1))) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
+         }
+@@ -24509,9 +24543,24 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
+             return nil;
+         }
++        NSMutableArray<NMV2Texture *> *mipLevels = nil;
++        if (mips > 1) {
++            const NSUInteger maxLevels = 1u + (63u - (NSUInteger)__builtin_clzll(MAX(desc.width, desc.height)));
++            if (mips > maxLevels) return nil;
++            mipLevels = [NSMutableArray arrayWithCapacity:mips - 1];
++            MTLTextureDescriptor *levelDesc = [desc copy];
++            levelDesc.mipmapLevelCount = 1;
++            for (NSUInteger level = 1; level < mips; ++level) {
++                levelDesc.width = MAX(1u, desc.width >> level);
++                levelDesc.height = MAX(1u, desc.height >> level);
++                NMV2Texture *surface = (NMV2Texture *)[self newTextureWithDescriptor:levelDesc];
++                if (!surface) return nil;
++                [mipLevels addObject:surface];
++            }
++        }
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+-        const BOOL poolEligible = (layers == 1 &&
++        const BOOL poolEligible = (mips == 1 && layers == 1 &&
+             tiled.total_bo_bytes >= kNMV2OwnedPoolMinBytes && tiled.total_bo_bytes <= kNMV2OwnedPoolMaxSingleBytes);
+         BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                  allocBytes:tiled.total_bo_bytes
+@@ -24563,6 +24612,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         tex->_bytesPerRow = tiled.pixel_pitch;
+         tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
+         tex->_layerSizeBytes = tiled.layer_size;
++        tex->_tiledDepthMipLevels = [mipLevels copy];
++        if (mips > 1) {
++            tex->_hwDescMips = 1u;
++        }
+         tex->_bufferOffset = 0;
+         tex->_nmPixelFormat = fmt;
+         tex->_layout = NM_LAYOUT_TILED_6_3;

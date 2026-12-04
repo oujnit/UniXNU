@@ -1,13 +1,14 @@
 # 小米平板 6S Pro 国行澎湃 OS 3 刷入 macOS 27.3 完整安装指南
 
-本文档完整记录在国行小米平板 6S Pro 12.4，代号 `sheng`，型号 `24018RPACC`，12 GB 内存与 512 GB 存储版本，原厂国行澎湃 OS `3.0.303.0.WNXCNXM.C07` 环境下，通过 UniXNU 成功构建、刷入、点亮并深度调优 **macOS 27.3 Beta 26C5035r** 的全流程、核心适配补丁与排障方案。
+本文档完整记录在国行小米平板 6S Pro 12.4，代号 `sheng`，型号 `24018RPACC`，12 GB 内存与 512 GB 存储版本，原厂国行澎湃 OS `3.0.303.0.WNXCNXM` 至 `3.0.306.0.WNXCNXM` 环境下，通过 UniXNU 成功构建、刷入、点亮并深度调优 **macOS 27.3 Beta 26C5035r** 的全流程、核心适配补丁与排障方案。
 
 经过多轮实机验证与调优，当前定版方案已达成以下状态：
 
-- **全量内存解锁**：实机可用内存由默认 6.41 GiB 解锁至 **10.96 GiB**，即 `hw.memsize = 11,765,858,304` 字节，已通过 4 GiB 逐页读写校验零错误。
-- **离线自由开关机**：不修改出厂分区表，不改动 `vendor_boot_b`、`vbmeta_b` 与 `init_boot_b`，不回锁 Bootloader。首次初始化后将日常镜像固化刷入 192 MiB 容量的 `boot_b` 分区，从此脱离电脑自由关机、重启直进 macOS 桌面，约 63 秒上线，随时可刷回原厂 `boot.img` 恢复澎湃 OS。
-- **苹果妙控板完整支持**：内置 `AppleTopCaseDriverV2`、`AppleUSBTopCaseDriver` 与 `AppleActuatorDriver`，完整恢复多指手势、轻点点按以及实体物理按压震动反馈。
-- **日常流畅度与续航调优**：启用 `vsync=60 vsync-fixed=1` 稳帧模式、`audio=4` 移除开机 150 秒模拟锁屏测试线程、`log=0` 关闭每 2 秒同步闪存的后台日志、`platform-sleep=1` 启用实体电源键息屏休眠与唤醒，并清除死循环占用单核的 `com.apple.msrpc.netlogon`，空闲时 `WindowServer` 低于 1%，`kernel_task` 约 7%。
+- **120 Hz 全原生 NativeMetal 图形加速**：参考 `zus12873/unixnu-huanmeng` 里程碑架构，淘汰早期 `metal2vulkan + Turnip` 翻译层，切换至全原生 `NativeAdrenoMetalV2` 与 `Adreno740` 内核驱动栈，达成 `3048 x 2032` 原生 **120 Hz** 满帧桌面，空闲时 `WindowServer` CPU 仅约 `1.0%` 至 `1.3%`，Wired 内存降至 `1.45 GiB`，交换内存为 `0 MB`。
+- **512 GB 双系统无损共存**：通过 LUN 0 末端物理隔断分区，`sda29 userdata` 分配 **244.20 GiB** 运行原厂国行澎湃 OS 3，`sda30 unixnu` 分配 **234.51 GiB** 独立运行 macOS 27.3，两套系统数据永久独立保留、互不清空。
+- **大内存解锁**：单系统或高段归并方案最高解锁 **10.96 GiB** 物理内存；国行双系统配合 `memory-outside=0` 安全主窗口模式稳定提供 **9.00 GiB** 可用物理内存，即 `hw.memsize = 9,663,660,032` 字节。
+- **离线自由开关机与临时引导双模式**：既支持单系统下将日常镜像固化刷入 192 MiB 容量的 `boot_b` 分区实现脱离电脑开机，也支持双系统下开机默认直进原厂澎湃 OS、按需通过 `fastboot boot` 2 秒临时引导进入 macOS 桌面。
+- **外设与日常体验完善**：完整支持苹果妙控板多指手势与物理按压震动、Xiaomi Focus Pen 原装焦点触控笔蓝牙压感、双声道扬声器与阵列麦克风、Wi-Fi 7 与蓝牙连接，以及实体电源键息屏休眠唤醒。
 
 ---
 
@@ -64,7 +65,7 @@ uefi = "../uefi-sheng"
 clang_bin = ".cache/edk2-llvm22"
 ipsw = "/Users/你的用户名/Downloads/UniversalMac_27.3_26C5035r_Restore.ipsw"
 data_ramdisk = "/Users/你的用户名/Project/UniXNU-work/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr"
-unique_chip_id = "5a3c9e17"
+unique_chip_id = "你的8位16进制芯片ID"
 target = "DEBUG"
 ```
 
@@ -321,7 +322,14 @@ sudo chmod 644 /Library/LaunchDaemons/com.local.bootfix.plist
 | 按电源键熄屏后轻碰屏幕仍会唤醒 | `TouchProbe.cpp` 仅检查磁吸键盘盖合盖状态，未接入背光熄灭或准备入睡门控；后台软件拦截空闲深睡时更易出现 | 退出阻止系统空闲睡眠的后台程序或合上磁吸键盘盖缓解；如需彻底根治，需在 `AppleARMBacklight.cpp`、`TouchProbe.cpp` 与 `NativeHidInput.cpp` 接入背光灭亮与睡眠门控 |
 | UU远程连接平板一直卡在加载画面 | `UURemoteServer` 撞上 `NativeAdrenoMetal` 下的 `HDRImageConverter_Metal` 空指针崩溃，且 `ScreenCaptureKit` 连续录屏流返回 0 帧 | 改用 macOS 自带「屏幕共享」即 VNC 或支持纯软编的远程工具，或在 UU远程中关闭硬件编码与 HDR 并排除代理干扰 |
 | 启动盘名称显示长串测试版卷标且桌面常驻 `Data` 磁盘图标 | 根目录 `/` 挂载只读封存卷 `FizzSeedUpdate26C5035r.arm64eSystemCryptex` 与 `.vroot` 校验绑定不可改名；225.5 GB `Data` 卷被识别为外置磁盘 | 切勿修改系统卷标也不要推出 `Data` 卷；在访达设置中取消勾选显示「外置磁盘」与「硬盘」即可隐藏图标 |
-| 系统日常掉帧、发烫或 CPU 空闲居高不下 | 120 Hz 帧预算过紧、`com.apple.msrpc.netlogon` 死循环吃单核，且 `log=1` 每 2 秒刷盘 | 日常镜像启用 `vsync=60 vsync-fixed=1`、`audio=4`、`log=0`，部署 `com.local.bootfix.plist` 强制清除 `netlogon`，优先使用静态壁纸与 2 倍整数缩放 `1524 x 1016` |
+| 系统日常掉帧、发烫或 CPU 空闲居高不下 | 早期 `m2v` 翻译层下 120 Hz 帧预算过紧、`com.apple.msrpc.netlogon` 死循环吃单核，且 `log=1` 每 2 秒刷盘 | 升级至第九章全原生 `NativeMetal` 120 Hz 驱动栈，或启用 `audio=4`、`log=0` 并部署 `com.local.bootfix.plist` 强制清除 `netlogon` |
+| 新版 `210 MB` 外置 `ramdisk` v4 镜像引导 35 秒自动退回 Fastboot | 国行澎湃 OS 3 ABL 不传递超大外置 `ramdisk` 载荷 | 应用 `uefi-sheng-huanmeng-cn-embed.patch` 与 `unixnu-ramdisk-embed-desc.patch`，打包为小于 `96 MiB` 的嵌入式 `UNXNFAT1` v4 镜像，且严格保持 `FD_BASE = 0xA7100000` |
+| 封装嵌入式镜像引导时停在 `MMU: HOBs built, enabling` | 编译 `BootShim.S` 时误将 `FD_BASE` 写成 `0xA7000000`，偏离固件真实链接基址 `1 MiB` | 读取 `uefi-sheng/Resources/Configs/sheng.toml` 确保传入 `-DFD_BASE=0xA7100000 -DFD_SIZE=0x300000` |
+| 新版架构引导卡在底部进度条约四分之一处 | 国行低端物理内存含未列入 `/reserved-memory` 的 TZ 保护区，且国行 TZ 指纹 QSEE 探测阻塞 | 在启动参数中加入 `memory-outside=0` 与 `fingerprint=0`，仅使用安全的 9 GiB 高段主内存窗口 |
+| 新版 `SHENG_BOOT_GUARD=1` 固件开机满 60 秒瞬间黑屏回 Fastboot | UEFI 已开启高通硬件看门狗，误传 `uefi-watchdog=0` 导致内核未接管喂狗 | 在 `SHENG_BOOT_GUARD=1` 固件下必须保留 `uefi-watchdog=1` 由内核喂狗线程持续接管 |
+| 切换全原生 `NativeMetal` 后黑屏，`WindowServer` 报 `status=-13` | Adreno 740 整条管线共享 `512` vec4 常量池，`QuartzCore` `fixed_vert_lph_gen` 加 `fixed_frag_lph_cpf` 常量总和超限 | 应用 `nativemetal-a740-halfconst-weather-safe.patch`，将几何与片元单阶段常量上限收敛为 `256` vec4 |
+| 苹果天气刚弹出窗口即闪退，或强行放行粒子后过一会儿黑屏重启 | `VFX/TexturePool.swift` 第 `62` 行分配 `16x16` 4 层 mipmap `Depth32Float_Stencil8` 纹理返回空指针致闪退；而前置粒子计算缺 `cmpxchg` 未执行时若单独放行 `amp_id` 顶点着色器会读脏缓冲致 GPU 挂死复位 | 应用 `nativemetal-a740-halfconst-weather-safe.patch` 补齐 `_tiledDepthMipLevels` 多级子表面分配并诚实拒绝未就绪的 `amp_id`；首次打开呈纯蓝空列表时在左上角搜索框手动输入城市名添加即可 |
+| 通过 SSH 执行 `/usr/sbin/screencapture` 报 `Operation not permitted` | SSH 会话位于后台独立安全上下文，受桌面图形会话与屏幕录制隐私权限隔离 | 在平板键盘按 `Command + Shift + 3` 截图后用 `scp` 拉取，或在平板桌面「隐私与安全性 -> 屏幕与系统音频录制」中为桌面终端授权 |
 
 ---
 
@@ -357,3 +365,69 @@ sudo chmod 644 /Library/LaunchDaemons/com.local.bootfix.plist
 2. **绝不直接运行官方整包脚本**：官方 `flash_all.sh` 与 `flash_all_except_storage.sh` 会整刷 `super` 并可能重写分区表，会冲毁双系统结构。
 3. **关闭澎湃 OS 自动 OTA 系统更新**：日常在应用商店更新所有软件和内置 App 完全安全，但务必在系统设置中关闭「自动下载更新」与「自动安装系统更新」，避免在线 OTA 触发 Virtual A/B 切槽或升级 ABL 导致 macOS 引导镜像不兼容。
 4. **始终保持 Bootloader 解锁且勿依赖 EDL 9008 兜底**：小米新机 EDL 受签名与授权限制，任何高危操作前务必先留好离机备份与 Fastboot 逃生通道。
+
+---
+
+## 九、升级 120 Hz 全原生 NativeMetal 图形栈与天气排障实录
+
+在完成第八章 512 GB 双系统无损共存基础上，可进一步参考社区稳定版总控仓库 `zus12873/unixnu-huanmeng` 的 `cd86b` 与 `cd87` 架构，将图形后端由早期 `metal2vulkan + Turnip` 升级为全原生 **NativeMetal** 驱动栈，在国行澎湃 OS `OS3.0.306.0.WNXCNXM` 上直接点亮 **120 Hz** 满帧桌面。
+
+### 1. 已验证的原生图形栈组件基线
+
+| 组件仓库 | 提交版本 | 核心职责 |
+| --- | --- | --- |
+| `UniXNU` | `ab5322187c` | 主框架构建器、4K 签名工具链、原生 GPU addon 组装与 `trustcache` 注入 |
+| `UniXNU-sheng` | `f7534ebc3d` | `sheng` 板级驱动、CPU 与 GPU 跨簇调度调优、焦点触控笔与睡眠唤醒支持 |
+| `uefi-sheng` | `1f116c586f` | SM8550 UEFI 固件与高段内存窗口映射 |
+| `NativeMetal` | `20258a05af` | 纯原生 `NativeAdrenoMetalV2` 驱动，含 AIR 到 NIR 再到 Adreno IR3 编译器与 PM4 发射器 |
+| `Adreno740` | `95f6fa748d` | 内核态 Adreno 740 提交队列、IOVA 映射与限幅 `snapshot` 恢复机制 |
+| `GopFramebuffer` | `d6ffddfd3a` | 原生 DPU 120 Hz 扫描输出与帧缓冲呈现桥接 |
+| `AppleKeyStoreState` | `9de5dbd032` | 软件锁屏锁存与密钥包状态管理 |
+| `DarwinBoot` | `2f804f726e` | UEFI 至 XNU 引导参数、设备树与内存窗口交接 |
+| `Mesa` | `85fda3b364` | 仅链接 `freedreno/ir3` 与 `compiler/nir` 静态编译库，零 Vulkan 运行时依赖 |
+
+### 2. 国行澎湃 OS 3 接入新版架构的四项适配要点
+
+直接构建上游或国际版面向 `OS3.0.305.0.WNXMIXM` 的外置 `210 MB` 镜像在国行机型上无法直接启动，需按顺序应用 `patches/sheng-cn-hyperos3/` 目录下的配套补丁并遵守四项约束：
+
+1. **嵌入式 `UNXNFAT1` 引导补丁**：
+   - 对 `uefi-sheng` 应用 `patches/sheng-cn-hyperos3/uefi-sheng-huanmeng-cn-embed.patch`，恢复 `BootShim.S` 在 `0xA75FF000` 写入小端序 `UXN2RAMD` 描述符，并在 `MemoryMapLib.c` 中同时保留国行 `ADSP DMA`、`MPSS DSM`、`0x880000000 + 0x39000000` 保护边界及 `ShengEmbeddedPayload` 输入内存保护。
+   - 对 `UniXNU` 应用 `patches/sheng-cn-hyperos3/unixnu-ramdisk-embed-desc.patch`，使 `UniXNURamDiskDxe.c` 优先识别 `0xA75FF000` 的嵌入式 `UNXNFAT1` 描述符，绕开国行 ABL 缺失 `/chosen/linux,initrd-start` 的限制。
+   - 保持 `UniXNU-sheng/drivers/ShengUfs/RootLayout.h` 应用 `unixnu-sheng-dualboot-partition.patch` 指向双系统独立的 `unixnu` 分区。
+   - 最终将 `BootShim`、`SILICIUM_UEFI.fd` 与 16 字节对齐的 `UNXNFAT1` 压缩载荷经 gzip 打包进小于 `96 MiB` 的 GKI v4 引导镜像，严格校验 `FD_BASE = 0xA7100000` 且保留末尾 `4096` 字节全零签名页。
+2. **国行低端内存碎片与指纹探测隔离**：在 `unixnu.toml` 启动参数中显式加入 `memory-outside=0` 关闭低端银行碎片收编，避开未在设备树声明的国行 TZ 保护洞，实机稳定可用内存为 `9.00 GiB`；同时设置 `fingerprint=0` 跳过国行 TZ 指纹 QSEE 握手阻塞。
+3. **高通硬件看门狗喂狗一致性**：新版 `uefi-sheng` 默认开启 `-D SHENG_BOOT_GUARD=1`，内核启动参数必须保留 `uefi-watchdog=1` 由内核喂狗线程持续接管；切勿照搬旧版 `SHENG_BOOT_GUARD=0` 时期的 `uefi-watchdog=0`，否则会在开机 60 秒整被硬件看门狗强制踢回 Fastboot。
+4. **后台纯净参数与底座一致性**：若无需测试实验性软件 P-256 注入，可加入 `ids-compat=0` 关闭 `libunixnu_ids_compat.dylib` 对 `identityservicesd` 的注入以避免后台 `SIGTRAP` 重启循环；单独迭代更新 `NativeAdrenoMetal.bundle` 时，推荐直接在已验证稳定的黄金 `payload` 副本上原地替换 `kernel.macho.gpuaddon` 与 `kernel.macho.trustcache`，保持 `kernel.macho`、`kernel.macho.adt` 与 `unixnu.toml` 逐字节不变。
+
+### 3. 修复 Adreno 740 原生着色器 `status=-13` 与 120 Hz 实机表现
+
+在 macOS 27.3 桌面上，`QuartzCore` 的合成管线会同时编译 `fixed_vert_lph_gen` 与 `fixed_frag_lph_cpf`。由于顶点与片元着色器在离线或运行时独立编译后再共享 Adreno 740 硬件的 `512` vec4 管线常量文件，未限制单阶段预算时会报 `VS/FS AIR linkage failed status=-13` 导致 `WindowServer` 无法点亮桌面。
+
+对 `NativeMetal` 应用 `patches/sheng-cn-hyperos3/nativemetal-a740-halfconst-weather-safe.patch`：
+
+```bash
+cd ~/Project/UniXNU-work/unixnu-huanmeng/NativeMetal
+git apply ../../UniXNU/patches/sheng-cn-hyperos3/nativemetal-a740-halfconst-weather-safe.patch
+```
+
+在 `air_to_nir_cabi.cpp` 的 `nm_air_compiler_create` 中将 `max_const_geom` 与 `max_const_frag` 限制为四对齐的半数预算即 `256` vec4，重新编译附带 308 项 `.nmir3` 预编译缓存的 `NativeAdrenoMetal.bundle` 后，实机验收指标如下：
+
+- **显示刷新率**：`ioreg` 实测 `PreciseSyncRate = 7864320`，原生 `3048 x 2032` **120 Hz** 满血输出。
+- **合成器负载与稳定性**：`WindowServer` 零重启、零 `nm_v2_batch_commit` 提交错误，桌面静置 CPU 占用仅 `1.0%` 至 `1.3%`。
+- **内存健康度**：Wired 核心常驻内存仅 `1.45 GiB`，压缩与 Swap 交换内存均为 `0 MB`。
+
+### 4. 苹果天气应用闪退、黑屏与空列表三阶段排障记录
+
+针对 macOS 27.3 自带「天气」应用在非 Apple 硬件上的异常表现，经逐帧统一日志与离线着色器库扫描，完整定位了三层机制并形成安全修复方案：
+
+1. **启动即闪退的直接原因**：天气应用的动态背景框架 `VFX` 在启动时调用 `newTextureWithDescriptor:` 申请一张 `16x16`、`MTLPixelFormatDepth32Float_Stencil8` 格式且带 `4` 层 mipmap 的 2D 纹理。上游 `NativeMetal` 因未实现 `TILED_6_3` 深度模板多级纹理而返回 `nil` 并记录 `tiled63_depth_mips_unsupported`，随即触发 `VFX/TexturePool.swift` 第 `62` 行 `Fatal error: Unable to allocate render target` 致命断言导致界面刚弹出就闪退。
+2. **强行放行 `amp_id` 导致运行片刻黑屏回 Fastboot 的深层原因**：对 `Weather-VFX.metallib` 全量 `649` 个函数做离线编译扫描可见，`VFX` 更新粒子物理状态与包围盒的前置计算着色器依赖尚未支持的 `air.atomic.global.cmpxchg.weak.i32` 等特性而跳过执行，粒子缓冲区处于未初始化状态。若此时将后置消费该缓冲区的 `custom_mesh_vert` 与 `particle_quad_vert` 中的 `air.amplification_id` 强行硬编码为常量 `0` 放行，天气加载完城市气象数据并开始渲染复杂动态粒子时，顶点着色器会读取未初始化的粒子缓冲并产生退化几何，导致 Adreno 740 光栅化管线卡死超过 `500` 毫秒，触发 `Adreno740` 内核驱动的硬件挂死重置钩子，在国行底层固件下引发高通保护硬复位回 Fastboot。
+3. **最终防闪退且防黑屏的安全方案**：`nativemetal-a740-halfconst-weather-safe.patch` 在 `NativeAdrenoMetalV2.mm` 中为 2D 单重采样 `TILED_6_3` 深度模板纹理补齐 `_tiledDepthMipLevels` 逐级独立子表面分配、单级与全表面视图转发，并将父表面硬件采样描述符级数锁为 `_hwDescMips = 1` 防止 GPU 越界读取；同时补齐 `air.sincos`、`air.fast_sincos` 与 `PredicatedOff` 空指针比较，并严格遵守 Contract 7 保持对未就绪 `air.amplification_id` 的诚实拒绝，使 `VFX` 自动走内部降级分支跳过未初始化的粒子绘制。
+4. **首次打开停在左栏空搜索框与右栏纯蓝底色的原因**：由于平板无内置 GPS 硬件，`locationd` 无当前位置缓存，当 `group.com.apple.weather.plist` 中的 `Cities` 已保存城市列表为空时，天气主界面默认展示空白初始态；只需在窗口左上角「搜索」框输入如 `深圳` 等城市名并点击添加，即可正常拉取并持久化展示完整气象数据。
+
+### 5. 给平板 macOS 远程截图的权限说明
+
+通过非 root 的 SSH 会话直接在后台调用 `/usr/sbin/screencapture` 会因 macOS 的 `audit session` 图形会话隔离与 TCC「屏幕与系统音频录制」权限拦截而返回 `Operation not permitted`。日常推荐两种合规截图方式：
+
+- **平板本地快捷键截图**：直接在平板连接的外接键盘上按 `Command + Shift + 3` 全屏截图或 `Command + Shift + 4` 区域截图，文件生成在平板桌面后由宿主机通过 `scp` 秒级拉回。
+- **桌面终端一次性授权**：在平板桌面打开「系统设置 -> 隐私与安全性 -> 屏幕与系统音频录制」，点击底部加号添加「终端」并打开开关，该授权保存在持久化 `Data` 卷中重启不丢失，此后即可在桌面终端会话内直接执行截图命令。

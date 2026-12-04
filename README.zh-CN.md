@@ -31,7 +31,7 @@ UniXNU 为不同 SoC 和设备的移植提供共享构建工具、ARM64 支持�
 
 文档：[unixnu.com](https://unixnu.com/zh/)。从[移植设备](https://unixnu.com/zh/porting/)或[构建与启动](https://unixnu.com/zh/building)开始。
 
-> **小米平板 6S Pro 国行澎湃 OS 3 指南：** 本 Fork 附带在国行澎湃 OS `3.0.303.0` 上零分区改动刷入并运行 macOS 27.3 的完整实践文档、UEFI 补丁与打包脚本，见 [小米平板 6S Pro 国行澎湃 OS 3 刷入 macOS 27.3 完整安装指南](docs/zh/guide/sheng-cn-hyperos3-macos27.md)。
+> **小米平板 6S Pro 国行澎湃 OS 3 指南：** 本 Fork 附带在国行澎湃 OS `3.0.303.0` 至 `3.0.306.0` 上实现 512 GB 双系统无损共存、120 Hz 全原生 `NativeMetal` 图形加速与天气排障修复的完整实践文档、补丁及打包脚本，见 [小米平板 6S Pro 国行澎湃 OS 3 刷入 macOS 27.3 完整安装指南](docs/zh/guide/sheng-cn-hyperos3-macos27.md)。
 
 ## 仓库
 
